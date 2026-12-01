@@ -12,8 +12,11 @@ from app.rolling import (
     PROMPT_SAFETY_TOKENS,
     PROMPT_TOKEN_LIMIT,
     SAMPLE_RATE,
+    EmittedSegment,
     LanguageLock,
     adjust_timestamps,
+    check_span,
+    compare_cut,
     context_prompt,
     find_cut,
     is_minor_end_clamp,
@@ -154,6 +157,29 @@ def test_forced_cut_propagates_to_block(tmp_path):
     path = noise_wav(tmp_path, 25)
     blocks = list(iter_audio_blocks(path, 10, 3, 60, speech_fn=all_speech))
     assert [b.forced_cut for b in blocks] == [True, True, False]
+
+
+@pytest.mark.parametrize("speech_fn", [no_speech, all_speech])
+def test_lookahead_adds_right_context_without_changing_blocks(tmp_path, speech_fn):
+    path = noise_wav(tmp_path, 35.3)
+    whole = decode_media(path, 60)
+    blocks = list(iter_audio_blocks(path, 10, 3, 60, speech_fn=speech_fn, lookahead_sec=2))
+    # 區塊範圍仍完整覆蓋原檔、不重疊；切點仍在搜尋視窗內。
+    assert np.array_equal(joined(blocks), whole)
+    for b in blocks[:-1]:
+        assert 7 * SR <= len(b.audio) <= 10 * SR
+    # 非最後一塊附上切點後 2 秒，內容就是下一塊的開頭；最後一塊沒有。
+    for previous, current in zip(blocks, blocks[1:], strict=False):
+        assert len(previous.right_context) == 2 * SR
+        assert np.array_equal(previous.right_context, current.audio[: 2 * SR])
+    assert blocks[-1].right_context.size == 0
+
+
+def test_lookahead_tail_shorter_than_lookahead_stays_in_last_block(tmp_path):
+    # 剩餘不足一塊加後文時不切，最後一塊可略長於 block_sec。
+    path = noise_wav(tmp_path, 11)
+    blocks = list(iter_audio_blocks(path, 10, 3, 60, speech_fn=no_speech, lookahead_sec=2))
+    assert len(blocks) == 1 and len(blocks[0].audio) == 11 * SR
 
 
 def test_short_last_block(tmp_path):
@@ -372,3 +398,143 @@ def test_language_mixed_never_locks():
     lock = LanguageLock("mixed")
     lock.observe("zh", 300)
     assert lock.language is None
+
+
+# --- 切點核對（C） ----------------------------------------------------------
+
+
+def seg(segment_id, start, end, text="字"):
+    return EmittedSegment(segment_id, start, end, text)
+
+
+def test_check_span_takes_segments_overlapping_the_window():
+    before = [seg(1, 60, 84), seg(2, 80, 92), seg(3, 93, 99.5)]
+    after = [seg(4, 100.2, 108), seg(5, 109, 114), seg(6, 114.5, 120), seg(7, 116, 125)]
+    start, end, covered = check_span(before, after, 100, 15)
+    # 1 結尾早於 85、7 起點晚於 115，不納入；2、6 與範圍重疊而納入，範圍以完整片段為界。
+    assert [s.segment_id for s in covered] == [2, 3, 4, 5, 6]
+    assert (start, end) == (80, 120)
+
+
+def test_check_span_includes_long_first_segment_of_next_block():
+    # 實錄 clip_02／clip_06：下一塊第一段長達 20 多秒，切點後的漏句或重複就在這段裡。
+    _, end, covered = check_span([seg(1, 90, 99)], [seg(2, 100.5, 126)], 100, 15)
+    assert [s.segment_id for s in covered] == [1, 2] and end == 126
+
+
+def test_check_span_one_sided_and_silent():
+    start, end, covered = check_span([], [seg(4, 101, 105)], 100, 15)
+    assert (start, end) == (100, 105) and [s.segment_id for s in covered] == [4]
+    start, end, covered = check_span([seg(1, 95, 99)], [], 100, 15)
+    assert (start, end) == (95, 100)
+    assert check_span([seg(1, 10, 20)], [seg(2, 130, 140)], 100, 15) is None
+
+
+def test_check_span_stops_at_non_finite_times():
+    before = [seg(1, 90, 92), seg(2, float("nan"), float("nan")), seg(3, 95, 99)]
+    _, _, covered = check_span(before, [], 100, 15)
+    assert [s.segment_id for s in covered] == [3]
+
+
+@pytest.mark.parametrize(
+    ("segments", "verify", "reasons"),
+    [
+        # 標點、空白、大小寫不算差異
+        (["我們下週 API 上線。"], "我們下週api上線", []),
+        # 實錄 clip_01：長段落中的短生成句；整體相符率 0.86 會放過，逐片段判定抓得到
+        (
+            [
+                "那這兩個我們都測完了,所以兩個其實都算是有過。",
+                "那只是接下來的話,我們應該就是會安排,請茂尼那邊去做,可以給你們做測試了。",
+                "謝謝大家。",
+            ],
+            "那這兩個我們都測完了,所以兩個其實都算是有過的,那只是接下來的話,"
+            "我們應該就是會安排請茂林裡面去做,可以給你們做測試了。",
+            ["generated"],
+        ),
+        # 實錄 clip_08：模型本身用字差異大，但沒有整段生成、漏句或重複，不列入
+        (
+            [
+                "譬如說,通過這邊,你教的那個剛剛現在沒有去扯啊,你這個... "
+                "因為我不知道是... 現在是算在..."
+            ],
+            "包含這邊,那個鋼,現在就沒有吹啊,因為不知道這一次是算在...",
+            [],
+        ),
+        # 重辨識沒有文字：接起來的稿可能是生成內容
+        (["我們下週 API 上線"], "", ["generated"]),
+        # 漏句：核對版本中段有連續 8 字以上不在接起來的稿中（實錄 clip_07）
+        (
+            ["那這邊的話，東川還有沒有要備和大家要討論的。", "其實就是關係到說，我們上次的討論嘛"],
+            "那這邊的話，東春還沒有要和大家要討論的。那POCO是要BED嗎？其實這就是關係到說，我們上次討論嘛",
+            ["missing"],
+        ),
+        # 頭尾多出的字是範圍邊界外的話，不算漏句（實錄 clip_06）
+        (
+            ["我們下週 API 上線，請大家準備好資料"],
+            "好的那我們先開始吧 我們下週 API 上線，請大家準備好資料 因為如果是我們那邊都",
+            [],
+        ),
+        # 講者口語本身的短重複不算（實錄 clip_05）
+        (
+            ["那你B3，那你B3就要把料拔掉，然後其他料先送過去"],
+            "那你D3就要把料拔掉然後其他料先送過去",
+            [],
+        ),
+        # 相鄰片段相同，或片段內相鄰重複
+        # 實錄 clip_07：漏掉「那 pogo 是要背」，只剩重複的「對」
+        (["對。", "對。", "對。"], "或者是搖背。", ["repeated"]),
+        (
+            ["鎖著頭吧? 他應該都一直鎖著頭吧? 他應該都一直鎖著頭吧?"],
+            "他應該都一直鎖著頭吧",
+            ["repeated"],
+        ),
+        # 兩邊都太短，不判斷
+        (["好"], "", []),
+    ],
+)
+def test_compare_cut(segments, verify, reasons):
+    assert compare_cut(segments, verify)[0] == reasons
+
+
+def word(start, end, text):
+    from types import SimpleNamespace
+
+    return SimpleNamespace(start=start, end=end, word=text)
+
+
+def segment(start, end, text, words=None):
+    from types import SimpleNamespace
+
+    return SimpleNamespace(start=start, end=end, text=text, words=words)
+
+
+def test_trim_at_cut_drops_words_after_cut():
+    from app.rolling import trim_at_cut
+
+    words = [
+        word(93, 95, "老闆"),
+        word(95, 99, "一定要的"),
+        word(101.5, 102.5, "所以"),
+        word(102.5, 104, "你們"),
+    ]
+    # 中點在切點（101.79）前的字保留；結尾不超過最後保留字與切點。
+    assert trim_at_cut(segment(93, 104, "老闆一定要的所以你們", words), 101.79) == (
+        93,
+        99,
+        "老闆一定要的",
+    )
+    # 整段字都在切點後：交給下一塊。
+    assert trim_at_cut(segment(101, 104, "所以你們", words[2:]), 101.79) is None
+
+
+def test_trim_at_cut_keeps_segments_inside_or_without_words():
+    from app.rolling import trim_at_cut
+
+    inside = segment(90, 99, "完整", [word(90, 99, "完整")])
+    assert trim_at_cut(inside, 101.79) == (90, 99, "完整")
+    # 沒有逐字資訊時無法截斷，原樣保留。
+    assert trim_at_cut(segment(93, 104, "無逐字"), 101.79) == (93, 104, "無逐字")
+    # 結尾略超出但每個字的中點都在切點前：不截。
+    edge = segment(95, 102, "邊界", [word(95, 101, "邊界")])
+    assert trim_at_cut(edge, 101.79) == (95, 102, "邊界")

@@ -51,7 +51,10 @@ def test_rolling_header_lists_only_flagged_cuts():
         end_clamped=4,
     )
     header = export(meta, [], "txt")
-    assert "切點 3 個；請優先回聽 00:20:01、00:30:00、00:50:00（時間調整或強制切塊）" in header
+    assert (
+        "切點 3 個；請優先回聽 00:20:01（時間調整）、00:30:00（強制切塊）、00:50:00（時間調整）"
+        in header
+    )
     assert "其餘 1 個切點未偵測到時間異常" in header
     assert "4 段結尾略超出切點（1 秒內），已自動截齊" in header
     assert "切點附近請回聽確認" not in header
@@ -61,6 +64,37 @@ def test_rolling_header_without_anomalies():
     header = export(rolling_meta([]), [], "txt")
     assert "切點 3 個；3 個切點未偵測到時間異常" in header
     assert "請優先回聽" not in header and "截齊" not in header
+
+
+def cut_check(cut, agree):
+    from app.schemas import CutCheck
+
+    return CutCheck(
+        cut_sec=cut,
+        start_sec=cut - 5,
+        end_sec=cut + 5,
+        segment_ids=[1],
+        agree=agree,
+        score=1.0 if agree else 0.4,
+        raw_text="x",
+        text="x",
+    )
+
+
+def test_rolling_header_uses_cut_checks():
+    meta = rolling_meta(
+        ["timestamp_adjusted@12:t=1195.30-1215.00", "boundary_forced@1800.0"],
+    ).model_copy(
+        update={
+            # 598.5 不一致；1201.0 雖有時間調整但核對一致，不再列出；1800.0 未核對。
+            "cut_checks": [cut_check(598.5, False), cut_check(1201.0, True)],
+        }
+    )
+    header = export(meta, [], "txt")
+    assert "請優先回聽 00:09:58（核對不一致）、00:30:00（強制切塊）" in header
+    assert "1 個切點已自動核對一致" in header
+    assert "00:20:01" not in header
+    assert "未偵測到時間異常" not in header  # 三個切點都已歸類
 
 
 def test_rolling_header_legacy_relative_warnings_are_not_guessed():

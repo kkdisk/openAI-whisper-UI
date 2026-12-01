@@ -161,6 +161,19 @@ def rolling_events_transcribe(path, request, settings, emit, cancelled, resume=N
             },
         )
     emit("warning", {"code": "timestamp_adjusted@2:599.00-603.00"})
+    emit(
+        "cut_check",
+        {
+            "cut_sec": 598.5,
+            "start_sec": 590.0,
+            "end_sec": 605.0,
+            "segment_ids": [1, 2],
+            "agree": True,
+            "score": 0.95,
+            "raw_text": "原0 原1",
+            "text": "文0 文1",
+        },
+    )
     emit("info", {"duration_sec": 1300.0, "versions": {}, "model_revision": "test"})
 
 

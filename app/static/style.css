@@ -268,6 +268,10 @@ progress:not([value]) { appearance: auto; }
 .segment-editor textarea:disabled { text-decoration: line-through; opacity: .6; }
 .inserted { border-left: 3px solid var(--border-input); }
 .segment time { justify-self: start; align-self: start; padding: 3px 6px; margin-top: 4px; border-radius: 5px; background: var(--surface-subtle); color: var(--muted); font-size: 11px; line-height: 1.7; font-family: "Cascadia Mono", Consolas, monospace; font-variant-numeric: tabular-nums; }
+.segment.cut-check { background: var(--warning-surface); border-left: 3px solid var(--warning-border); }
+.segment.cut-check time { color: var(--warning-ink); }
+.cut-check blockquote { margin: 6px 0; padding: 8px 10px; border-left: 2px solid var(--warning-border); white-space: pre-wrap; }
+.cut-check .hint { margin: 0; color: var(--warning-ink); }
 .empty { padding: 90px 16px; text-align: center; }
 .empty-mark { display: grid; place-items: center; width: 58px; height: 58px; margin: 0 auto 18px; border-radius: 16px; background: var(--accent-surface); color: var(--empty-ink); }
 .empty-mark svg { width: 27px; height: 27px; }

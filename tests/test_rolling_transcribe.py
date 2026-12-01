@@ -29,7 +29,14 @@ def wav(path, seconds):
 
 
 def rolling(**overrides):
-    values = {"segmentation": "rolling", "block_sec": 20, "boundary_search_sec": 5}
+    # 基本行為測試預設關閉 B（後文參考）與 C（切點核對），兩者另有專門測試。
+    values = {
+        "segmentation": "rolling",
+        "block_sec": 20,
+        "boundary_search_sec": 5,
+        "lookahead_sec": 0,
+        "cut_check_sec": 0,
+    }
     return Settings(**{**values, **overrides})
 
 
@@ -271,6 +278,8 @@ def test_manager_records_rolling_metadata(tmp_path):
     header = export(done, manager.segments[meta.job_id], "txt")
     assert "分段辨識：rolling，區塊約 600 秒，切點 2 個" in header
     assert "請優先回聽 00:20:01" in header  # 強制切塊
+    assert [c.cut_sec for c in done.cut_checks] == [598.5] and done.cut_checks[0].agree
+    assert "1 個切點已自動核對一致" in header
     assert "3 段結尾略超出切點" in header
     restored = JobManager(settings, rolling_events_transcribe, False)
     assert restored.get(meta.job_id).boundaries_sec == [598.5, 1201.0]
@@ -383,3 +392,151 @@ def test_legacy_segment_reads_without_flag():
         '{"segment_id":1,"start_sec":0,"end_sec":1,"raw_text":"a","text":"a"}'
     )
     assert row.outside_audio is False
+
+
+# --- B：切點後文參考；C：切點核對 -------------------------------------------
+
+
+class OverlapEngine(Engine):
+    """區塊呼叫每 3 秒一段直到音訊結尾（含後文區）；核對呼叫回傳 verify_text。"""
+
+    def __init__(self, verify_text=""):
+        super().__init__()
+        self.lengths, self.verify_text = [], verify_text
+
+    def transcribe(self, audio, **options):
+        index = len(self.calls)
+        self.calls.append(options)
+        length = len(audio) / SR
+        self.lengths.append(length)
+        info = SimpleNamespace(language="zh", duration_after_vad=length)
+        if options["condition_on_previous_text"] is False:
+            rows = [SimpleNamespace(start=0.0, end=1.0, text=self.verify_text)]
+            return iter(rows if self.verify_text else []), info
+        rows = [
+            SimpleNamespace(start=s, end=s + 2, text=f" 第{index}次{int(s)}秒")
+            for s in np.arange(0, length - 2, 3)
+        ]
+        return iter(rows), info
+
+
+def test_lookahead_and_cut_checks_in_rolling_loop(tmp_path, engine):
+    engine["engine"] = model = OverlapEngine()
+    events = run(tmp_path, rolling(lookahead_sec=2, cut_check_sec=6), seconds=50)
+    blocks = of(events, "block")
+    assert len(blocks) == 3
+    block_calls = [i for i, c in enumerate(model.calls) if c["condition_on_previous_text"]]
+    # B：非最後一塊多送 2 秒後文給模型；最後一塊沒有。
+    lengths = [model.lengths[i] for i in block_calls]
+    assert lengths[:2] == pytest.approx([b["duration_sec"] + 2 for b in blocks[:2]])
+    assert lengths[2] == pytest.approx(blocks[2]["duration_sec"])
+    # 後文區的片段屬於下一塊，不輸出；片段連號且都落在本塊範圍內。
+    segments = of(events, "segment")
+    assert [s["segment_id"] for s in segments] == list(range(1, len(segments) + 1))
+    cuts = [b["offset_sec"] for b in blocks[1:]]
+    assert not any(s["outside_audio"] for s in segments)
+    for cut in cuts:
+        assert not any(s["start_sec"] < cut < s["end_sec"] for s in segments)
+    # C：每個切點核對一次，核對不帶前文、只帶引導句與術語。
+    checks = of(events, "cut_check")
+    assert [c["cut_sec"] for c in checks] == pytest.approx(cuts)
+    verify_calls = [c for c in model.calls if not c["condition_on_previous_text"]]
+    assert len(verify_calls) == 2
+    assert all(isinstance(c["initial_prompt"], str) for c in verify_calls)
+    assert all(c["language"] == "zh" for c in verify_calls)
+    # 核對音訊＝完整片段範圍兩側各加 0.3 秒。
+    verify_lengths = [model.lengths[i] for i, c in enumerate(model.calls) if c in verify_calls]
+    for check, length in zip(checks, verify_lengths, strict=True):
+        assert length == pytest.approx(check["end_sec"] - check["start_sec"] + 0.6, abs=1e-3)
+        assert check["segment_ids"]
+        covered = [s for s in segments if s["segment_id"] in check["segment_ids"]]
+        assert covered[0]["start_sec"] == pytest.approx(check["start_sec"])
+        # 重辨識沒有文字、接起來的稿有文字：判為不一致。
+        assert check["agree"] is False and check["text"] == ""
+    # 核對在下一塊的 block 事件之前送出。
+    kinds = [(k, d.get("offset_sec")) for k, d in events if k in {"block", "cut_check"}]
+    assert kinds.index(("cut_check", None)) < kinds.index(("block", cuts[0]))
+
+
+def test_cut_check_skips_resume_seam(tmp_path, engine):
+    engine["engine"] = OverlapEngine()
+    resume = {"from_sec": 10.0, "first_segment_id": 7, "context_text": ""}
+    events = run(tmp_path, rolling(lookahead_sec=2, cut_check_sec=6), seconds=50, resume=resume)
+    blocks = of(events, "block")
+    # 續跑接縫不是切點，只核對本次產生的切點。
+    assert len(of(events, "cut_check")) == len(blocks) - 1
+
+
+def test_check_cut_agrees_and_converts_text():
+    from app.rolling import AudioBlock, EmittedSegment
+    from app.transcriber import check_cut, transcription_options
+
+    received = []
+
+    class Model:
+        def transcribe(self, audio, **options):
+            received.append((len(audio), options))
+            rows = [SimpleNamespace(start=0, end=1, text=" 会议 讨论，API 上线。")]
+            return iter(rows), None
+
+    request = JobRequest(source_name="a.wav", expected_bytes=1, terms="API")
+    options = transcription_options(request)
+    before = [EmittedSegment(1, 90.0, 95.0, "会议讨论"), EmittedSegment(2, 96.0, 99.0, "API")]
+    after = [EmittedSegment(3, 100.5, 103.0, "上线")]
+    block = AudioBlock(100 * SR, np.zeros(20 * SR, dtype=np.float32), False)
+    tail = np.zeros(int(15.3 * SR), dtype=np.float32)
+    check = check_cut(
+        Model(),
+        options,
+        options["initial_prompt"],
+        "zh",
+        Settings(cut_check_sec=15),
+        request,
+        ([*before], tail),
+        after,
+        block,
+        lambda: False,
+    )
+    assert check["agree"] is True and check["score"] == 1.0
+    assert check["segment_ids"] == [1, 2, 3]
+    assert (check["start_sec"], check["end_sec"]) == (90.0, 103.0)
+    assert check["text"] == "會議 討論，API 上線。"
+    length, opts = received[0]
+    assert length == int(round(13.6 * SR)) or abs(length - 13.6 * SR) <= 2
+    assert opts["condition_on_previous_text"] is False
+    assert opts["initial_prompt"] == options["initial_prompt"]
+
+
+class SpanEngine(Engine):
+    """每塊最後一段跨過切點：前半在塊內、後半在後文區；並記錄是否要求逐字時間戳。"""
+
+    def transcribe(self, audio, **options):
+        self.calls.append(options)
+        length = len(audio) / SR
+        core = length - 2 if options.get("word_timestamps") else length
+        words = [
+            SimpleNamespace(start=core - 3, end=core - 1, word="切點前"),
+            SimpleNamespace(start=core + 0.5, end=core + 1.5, word="切點後"),
+        ]
+        rows = [
+            SimpleNamespace(start=0.0, end=2.0, text="開頭", words=None),
+            SimpleNamespace(start=core - 3, end=core + 1.5, text="切點前切點後", words=words),
+        ]
+        info = SimpleNamespace(language="zh", duration_after_vad=length)
+        return iter(rows), info
+
+
+def test_lookahead_trims_segment_spanning_cut_by_words(tmp_path, engine):
+    engine["engine"] = model = SpanEngine()
+    events = run(tmp_path, rolling(lookahead_sec=2), seconds=50)
+    blocks = of(events, "block")
+    # 只有帶後文的區塊要求逐字時間戳。
+    assert [c.get("word_timestamps", False) for c in model.calls] == [True, True, False]
+    spanning = [s for s in of(events, "segment") if s["raw_text"].startswith("切點前")]
+    assert [s["raw_text"] for s in spanning[:2]] == ["切點前", "切點前"]
+    for s, block in zip(spanning[:2], blocks[1:], strict=True):
+        # 結尾為最後保留字的結尾，不超過下一塊起點，也不算時間調整。
+        assert s["end_sec"] <= block["offset_sec"]
+    assert [b["cut_trimmed"] for b in blocks] == [1, 1, 0]
+    assert spanning[2]["raw_text"] == "切點前切點後"  # 最後一塊不截
+    assert not [w for w in of(events, "warning") if "timestamp_adjusted" in w["code"]]

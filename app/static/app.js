@@ -103,11 +103,12 @@ function showMeta(meta){
   const eta=meta.status==="transcribing"&&running&&done>=60&&activeElapsed>=10&&meta.duration_sec?time(Math.max(0,activeElapsed*(meta.duration_sec-meta.last_position_sec)/done)):running?"估算中":"暫停估算";
   $("timing").textContent=`已保存位置 ${time(meta.last_position_sec)} / ${time(meta.duration_sec)} · ${runStart(meta)?"本次續跑":"總"}耗時 ${time(meta.elapsed_sec)} · 活動 ${time(activeElapsed)} · 暫停 ${time(meta.paused_sec??0)} · 剩餘 ${terminal.has(meta.status)?"—":eta}（估計）`;
   $("status").textContent+=` · 選擇 ${meta.request.device||"cpu"} · 實際 ${meta.actual_device||(meta.request.device&&meta.request.device!=="cpu"?"待確認":"cpu")} / ${meta.compute_type||"int8"}${meta.actual_device_index!=null?" · GPU "+meta.actual_device_index:""}${meta.fallback_reason?" · 已回退 CPU（"+meta.fallback_reason+"）":""}`;
-  if(meta.error)message(meta.error);else if(meta.warnings.length)message(warningSummary(meta.warnings));
+  if(meta.error)message(meta.error);else if(meta.warnings.length||meta.cut_checks?.length)message(warningSummary(meta.warnings,meta.cut_checks||[]));
+  mountCutChecks();
   document.querySelectorAll("[data-format]").forEach(b=>b.disabled=false);
   $("copy").disabled=!editedRows().length;updateButtons();
 }
-function warningSummary(warnings){
+function warningSummary(warnings,checks=[]){
   const byId=new Map(rows.map(row=>[row.segment_id,row]));
   const adjusted=[],forced=[],other=[];
   for(const code of warnings){
@@ -123,6 +124,10 @@ function warningSummary(warnings){
     lines.push(`分段切點附近有 ${adjusted.length} 段時間超出區塊，已調整${excluded?`；其中 ${excluded} 段無對應音訊，已自動排除（可在逐字稿中復原）`:""}。${times.length?`位置：${times.slice(0,6).join("、")}${times.length>6?" 等":""}。`:""}請回聽確認。`);
   }
   if(forced.length)lines.push(`有 ${forced.length} 處在連續說話中強制切塊：${forced.slice(0,6).map(time).join("、")}${forced.length>6?" 等":""}，請回聽確認。`);
+  if(checks.length){
+    const differ=checks.filter(check=>!check.agree);
+    lines.push(`切點自動核對：${checks.length-differ.length} 個一致${differ.length?`；${differ.length} 個不一致：${differ.slice(0,6).map(check=>`${time(check.cut_sec)}（${cutCheckReasons(check)}）`).join("、")}${differ.length>6?" 等":""}，逐字稿中已附上核對版本，可比對後採用`:""}。`);
+  }
   return [...lines,...other].join("\n");
 }
 function append(row){
@@ -140,7 +145,7 @@ function appendNext(row){
   const text=editor?.ready?editControls(row):document.createElement("span");
   if(!editor?.ready)text.textContent=row.text;
   node.append(stamp,text);$("transcript").append(node);$("copy").disabled=false;
-  if(editor?.ready){editor.sourceNodes.set(row.segment_id,node);mountInserted(row.segment_id);}
+  if(editor?.ready){editor.sourceNodes.set(row.segment_id,node);mountInserted(row.segment_id);mountCutChecks();}
 }
 function showSaveStatus(){
   $("saveStatus").textContent=!editor?"":editor.error?editor.error:editor.saving?"儲存中…":editor.dirty.size?"等待儲存…":editor.ready?"修訂已儲存於本機":"載入修訂中…";
@@ -231,6 +236,63 @@ async function insertSentence(anchor){
   }catch(error){current.error=`新增失敗：${error.message}`;}
   finally{current.saving=null;current.inserting=false;$("copy").disabled=!editedRows().length;showSaveStatus();updateButtons();}
 }
+// 切點核對不一致時，在核對範圍最後一段之後附上獨立重新辨識的版本，供比對或一鍵採用。
+function mountCutChecks(){
+  if(!editor?.ready||!selected||selected.job_id!==editor.job)return;
+  for(const check of selected.cut_checks||[]){
+    const key=String(check.cut_sec);
+    if(check.agree||!check.segment_ids?.length||editor.checkNodes.has(key))continue;
+    const last=check.segment_ids[check.segment_ids.length-1];
+    if(!editor.sourceNodes.has(last))continue;
+    editor.checkNodes.add(key);
+    const next=editor.sourceNodes.get(last+1),note=cutCheckNode(check);
+    if(next)$("transcript").insertBefore(note,next);else $("transcript").append(note);
+  }
+}
+const cutReasonLabels={generated:"可能有生成或錯置的文字",missing:"可能漏句",repeated:"可能重複"};
+function cutCheckReasons(check){ return (check.reasons||[]).map(r=>cutReasonLabels[r]||r).join("、")||"不一致"; }
+function cutCheckApplied(check){
+  return [...editor.map.values()].some(row=>row.key.startsWith("u:")&&!row.deleted&&row.anchor===check.segment_ids[0]-1&&row.text===check.text);
+}
+function cutCheckNode(check){
+  const node=document.createElement("div");node.className="segment cut-check";
+  const stamp=document.createElement("time");stamp.textContent=`切點 ${time(check.cut_sec)}`;
+  const body=document.createElement("div");
+  const hint=document.createElement("p");hint.className="hint";
+  hint.textContent=`切點核對：${cutCheckReasons(check)}（整體相符 ${Math.round(check.score*100)}%）：下面是 ${time(check.start_sec)}～${time(check.end_sec)} 第 ${check.segment_ids[0]}～${check.segment_ids[check.segment_ids.length-1]} 段的獨立重新辨識，請與上方逐字稿比對；兩者都可能有誤。`;
+  const text=document.createElement("blockquote");text.textContent=check.text||"（重新辨識沒有文字：上方內容可能是模型自行生成，請回聽）";
+  const tools=document.createElement("div");tools.className="edit-tools";
+  const adopt=document.createElement("button");adopt.type="button";adopt.className="secondary";
+  const applied=cutCheckApplied(check);
+  adopt.textContent=applied?"已採用核對版本":"採用核對版本";adopt.disabled=applied||!check.text;
+  adopt.onclick=()=>adoptCutCheck(check);
+  const copy=document.createElement("button");copy.type="button";copy.className="secondary";copy.textContent="複製核對版本";copy.disabled=!check.text;
+  copy.onclick=async()=>{try{await navigator.clipboard.writeText(check.text);message("核對版本已複製。");}catch{message("無法自動複製，請手動選取核對版本文字。");}};
+  tools.append(adopt,copy);body.append(hint,text,tools);node.append(stamp,body);
+  return node;
+}
+async function adoptCutCheck(check){
+  const current=editor;
+  if(!current?.ready||current.inserting||!check.text||cutCheckApplied(check))return;
+  if(!confirm(`以核對版本取代第 ${check.segment_ids[0]}～${check.segment_ids[check.segment_ids.length-1]} 段？
+原段落會標為刪除，仍可逐段復原；新增的核對版本也可刪除。`))return;
+  current.inserting=true;showSaveStatus();updateButtons();
+  let wrote=false,failure="";
+  try{
+    if(!await flushEdits())return;
+    const put=async row=>{const state=await api(`/api/jobs/${current.job}/revisions`,{method:"PUT",headers:{"Content-Type":"application/json"},body:JSON.stringify({version:current.version,row})});current.version=state.version;wrote=true;return state;};
+    for(const id of check.segment_ids){
+      const original=rows.find(row=>row.segment_id===id);if(!original)continue;
+      const saved=current.map.get(`s:${id}`);
+      await put({key:`s:${id}`,anchor:0,text:saved?.text??original.text,deleted:true,start_sec:null,end_sec:null});
+    }
+    const timed=check.end_sec>check.start_sec;
+    await put({key:"new",anchor:check.segment_ids[0]-1,text:check.text,deleted:false,start_sec:timed?check.start_sec:null,end_sec:timed?check.end_sec:null});
+  }catch(error){failure=`採用核對版本未完成：${error.message}`;current.error=failure;}
+  finally{current.inserting=false;showSaveStatus();updateButtons();}
+  // 重新載入以重建編輯欄位；部分寫入後失敗也重新載入，畫面才與已儲存內容一致。
+  if(wrote&&editor===current){await selectJob(current.job);if(failure)message(`${failure}（已儲存的部分已顯示，可逐段復原）`);}
+}
 function editedRows(){
   if(!editor?.ready)return rows.filter(row=>!row.outside_audio);
   const result=[];
@@ -250,7 +312,7 @@ async function selectJob(id){
   rows=[];lastId=0;pendingRows.clear();selected=null;editor=null;showSaveStatus();updateButtons();$("copy").disabled=true;document.querySelectorAll("[data-format]").forEach(b=>b.disabled=true);message();$("transcript").replaceChildren();
   try{
     const meta=await api(`/api/jobs/${id}`);if(ticket!==generation)return;showMeta(meta);
-    editor={job:id,ready:false,version:0,map:new Map(),dirty:new Map(),mounted:new Set(),sourceNodes:new Map(),saving:null,error:""};showSaveStatus();
+    editor={job:id,ready:false,version:0,map:new Map(),dirty:new Map(),mounted:new Set(),sourceNodes:new Map(),checkNodes:new Set(),saving:null,error:""};showSaveStatus();
     const revision=await api(`/api/jobs/${id}/revisions`);if(ticket!==generation)return;
     editor.version=revision.version||0;editor.map=new Map((revision.rows||[]).map(row=>[row.key,row]));editor.ready=true;
     mountInserted(0);showSaveStatus();

@@ -537,6 +537,58 @@ test("warnings are summarized in plain language with positions",async()=>{
   assert.doesNotMatch(text,/timestamp_adjusted/);
 });
 
+test("cut checks are summarized and only disagreements are shown in the transcript",async()=>{
+  const {evaluate,elements}=setup();await seedEditor(evaluate);
+  evaluate(`append({segment_id:2,start_sec:5,end_sec:10,text:"duplicate"});append({segment_id:3,start_sec:10,end_sec:12,text:"after"});`);
+  const checks=`[{cut_sec:8,start_sec:0,end_sec:10,segment_ids:[1,2],agree:false,score:0.42,raw_text:"fixed",text:"fixed"},{cut_sec:600,start_sec:590,end_sec:605,segment_ids:[3],agree:true,score:1,raw_text:"a",text:"a"}]`;
+  const summary=evaluate(`warningSummary([],${checks})`);
+  assert.match(summary,/切點自動核對：1 個一致；1 個不一致：00:00:08（不一致）/);
+  assert.match(evaluate(`warningSummary([],[{cut_sec:8,agree:false,reasons:["generated","repeated"],score:0.5}])`),/00:00:08（可能有生成或錯置的文字、可能重複）/);
+  evaluate(`showMeta({...meta,cut_checks:${checks}});showMeta({...meta,cut_checks:${checks}});`);
+  const children=elements.get("transcript").children;
+  const notes=children.filter(node=>node.className==="segment cut-check");
+  assert.equal(notes.length,1,"agreeing check is not shown and the note mounts once");
+  // 附在核對範圍最後一段（第 2 段）之後、第 3 段之前。
+  assert.equal(children.indexOf(notes[0]),2);
+  const [stamp,body]=notes[0].children;
+  assert.equal(stamp.textContent,"切點 00:00:08");
+  assert.match(body.children[0].textContent,/相符 42%/);
+  assert.equal(body.children[1].textContent,"fixed");
+  assert.equal(body.children[2].children[0].textContent,"採用核對版本");
+});
+
+test("adopting a cut check deletes the covered segments and inserts the checked text",async()=>{
+  const {evaluate}=setup();await seedEditor(evaluate);
+  evaluate(`append({segment_id:2,start_sec:5,end_sec:10,text:"duplicate"});`);
+  await evaluate(`
+    var bodies=[];var reloaded=0;var version=0;
+    confirm=()=>true;
+    selectJob=async()=>{reloaded++;};
+    api=async(path,options)=>{bodies.push(JSON.parse(options.body));return {version:++version,rows:[]};};
+    adoptCutCheck({cut_sec:8,start_sec:0,end_sec:10,segment_ids:[1,2],agree:false,score:0.4,raw_text:"fixed",text:"fixed"});
+  `);
+  const bodies=evaluate("JSON.stringify(bodies)");
+  assert.deepEqual(JSON.parse(bodies),[
+    {version:0,row:{key:"s:1",anchor:0,text:"original",deleted:true,start_sec:null,end_sec:null}},
+    {version:1,row:{key:"s:2",anchor:0,text:"duplicate",deleted:true,start_sec:null,end_sec:null}},
+    {version:2,row:{key:"new",anchor:0,text:"fixed",deleted:false,start_sec:0,end_sec:10}},
+  ]);
+  assert.equal(evaluate("reloaded"),1);
+});
+
+test("a failed adoption reloads what was saved and reports the failure",async()=>{
+  const {evaluate,elements}=setup();await seedEditor(evaluate);
+  await evaluate(`
+    var calls=0;var reloaded=0;
+    confirm=()=>true;
+    selectJob=async()=>{reloaded++;};
+    api=async()=>{if(++calls===2)throw new Error("disk");return {version:calls,rows:[]};};
+    adoptCutCheck({cut_sec:8,start_sec:0,end_sec:10,segment_ids:[1],agree:false,score:0.4,raw_text:"fixed",text:"fixed"});
+  `);
+  assert.equal(evaluate("reloaded"),1);
+  assert.match(elements.get("message").textContent,/採用核對版本未完成：disk/);
+});
+
 test("cpu-slow model warns unless the GPU is explicitly chosen",()=>{
   const {evaluate} = setup();
   evaluate(`cpuSlowModels=new Set(["breeze-asr-25"]);`);

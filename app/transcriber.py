@@ -4,6 +4,8 @@ import json
 from importlib.metadata import version
 from pathlib import Path
 
+import numpy as np
+
 from app.config import Settings
 from app.devices import CUDA_ERRORS, cuda_error, select_device
 from app.formatter import convert_text
@@ -216,12 +218,14 @@ def segment_payload(segment_id, start, end, text, request, outside_audio=False):
 def _transcribe_rolling(model, directory, path, request, settings, emit, cancelled, resume):
     """R2 分段辨識：逐塊推論，峰值記憶體由區塊長度而非總長決定。"""
     from app.rolling import (
+        EmittedSegment,
         LanguageLock,
         adjust_timestamps,
         context_prompt,
         declared_duration,
         is_minor_end_clamp,
         iter_audio_blocks,
+        trim_at_cut,
         with_last,
     )
 
@@ -249,9 +253,14 @@ def _transcribe_rolling(model, directory, path, request, settings, emit, cancell
         min_gap_sec=settings.min_gap_sec,
         start_sec=start_sec,
         stats=stats,
+        lookahead_sec=settings.lookahead_sec,
     )
     checkpoint = getattr(cancelled, "checkpoint", None)
     started = False
+    # 上一塊輸出的片段與結尾音訊，供切點核對；續跑的第一塊沒有上一塊。
+    previous_block: tuple[list[EmittedSegment], np.ndarray] | None = None
+    # 核對範圍以重疊判斷，上一塊最後一段可能早於切點前 check_sec 開始（片段最長約 30 秒）。
+    tail_samples = int((settings.cut_check_sec + MAX_SEGMENT_SEC + CUT_CHECK_PAD_SEC) * SAMPLE_RATE)
     for index, (block, last) in enumerate(with_last(blocks)):
         if cancelled():
             return
@@ -265,18 +274,30 @@ def _transcribe_rolling(model, directory, path, request, settings, emit, cancell
             opts["initial_prompt"] = context_prompt(
                 base_prompt, previous_text, encode, settings.prev_context_tokens
             )
-        block_length = len(block.audio) / 16000
+        block_length = len(block.audio) / SAMPLE_RATE
         next_offset = None if last else block.offset_sec + block_length
-        segments, info = model.transcribe(block.audio, **opts)
+        lookahead = block.right_context.size > 0
+        audio = np.concatenate([block.audio, block.right_context]) if lookahead else block.audio
+        if lookahead:
+            opts["word_timestamps"] = True  # 跨切點的片段需按字截斷，見 trim_at_cut
+        segments, info = model.transcribe(audio, **opts)
         texts = []
-        end_clamped = 0
+        emitted: list[EmittedSegment] = []
+        end_clamped = trimmed = 0
         for segment in controlled_segments(segments, cancelled):
             if cancelled():
                 return
+            seg_start, seg_end, text = segment.start, segment.end, segment.text
+            if lookahead:
+                kept = None if segment.start >= block_length else trim_at_cut(segment, block_length)
+                if kept is None:
+                    break  # 切點之後的內容由下一塊負責；片段依時間排序，後面也都屬於下一塊。
+                trimmed += kept[2] != segment.text
+                seg_start, seg_end, text = kept
             start, end, adjusted = adjust_timestamps(
-                segment.start, segment.end, block.offset_sec, next_offset
+                seg_start, seg_end, block.offset_sec, next_offset
             )
-            if adjusted and is_minor_end_clamp(segment.start, segment.end, block_length, last):
+            if adjusted and is_minor_end_clamp(seg_start, seg_end, block_length, last):
                 end_clamped += 1
             elif adjusted:
                 # t= 為原檔絕對時間（調整前）；舊版紀錄為塊內相對秒數，沒有 t=。
@@ -284,17 +305,16 @@ def _transcribe_rolling(model, directory, path, request, settings, emit, cancell
                     "warning",
                     {
                         "code": f"timestamp_adjusted@{next_id}:"
-                        f"t={block.offset_sec + segment.start:.2f}-"
-                        f"{block.offset_sec + segment.end:.2f}"
+                        f"t={block.offset_sec + seg_start:.2f}-"
+                        f"{block.offset_sec + seg_end:.2f}"
                     },
                 )
-            outside = bool(segment.start >= block_length)
-            emit(
-                "segment",
-                segment_payload(next_id, start, end, segment.text, request, outside),
-            )
+            outside = bool(seg_start >= block_length)
+            payload = segment_payload(next_id, start, end, text, request, outside)
+            emit("segment", payload)
             if not outside:
-                texts.append(segment.text.strip())  # 塊尾生成文字不帶入下一塊提示
+                texts.append(text.strip())  # 塊尾生成文字不帶入下一塊提示
+                emitted.append(EmittedSegment(next_id, start, end, payload["raw_text"]))
             next_id += 1
         if cancelled():
             return
@@ -302,19 +322,107 @@ def _transcribe_rolling(model, directory, path, request, settings, emit, cancell
         lock.observe(info.language, info.duration_after_vad)
         if texts:
             previous_text = " ".join(texts)[-2000:]
+        if previous_block is not None and settings.cut_check_sec > 0:
+            check = check_cut(
+                model,
+                options,
+                base_prompt,
+                lock.language,
+                settings,
+                request,
+                previous_block,
+                emitted,
+                block,
+                cancelled,
+            )
+            if cancelled():
+                return
+            if check is not None:
+                emit("cut_check", check)
+        previous_block = (emitted, block.audio[-tail_samples:].copy())
         emit(
             "block",
             {
                 "index": index,
                 "offset_sec": block.offset_sec,
-                "duration_sec": len(block.audio) / 16000,
+                "duration_sec": block_length,
                 "forced_cut": block.forced_cut,
                 "last": last,
                 "locked_language": lock.language if lock.language != was_locked else None,
                 "end_clamped": end_clamped,
+                "cut_trimmed": trimmed,
             },
         )
-    actual = stats.get("total_samples", 0) / 16000
+    actual = stats.get("total_samples", 0) / SAMPLE_RATE
     if expected is not None and abs(actual - expected) > 1.0:
         emit("warning", {"code": f"source_duration_mismatch:{actual:.1f}/{expected:.1f}"})
     emit("info", run_info(directory, actual))
+
+
+SAMPLE_RATE = 16000
+# 核對音訊在片段範圍兩側多留的秒數，避免時間戳誤差切掉首尾的字。
+CUT_CHECK_PAD_SEC = 0.3
+# Whisper 單一片段不超過一個 30 秒解碼視窗。
+MAX_SEGMENT_SEC = 30
+
+
+def check_cut(
+    model,
+    options,
+    base_prompt,
+    language,
+    settings,
+    request,
+    previous_block,
+    emitted,
+    block,
+    cancelled,
+):
+    """C：把切點前後的完整片段範圍獨立重辨識一次，與接起來的結果比對。
+
+    重辨識只帶引導句與術語、不帶前文，降低與接起來的稿犯同樣錯誤的機會；
+    同一模型兩次一致仍不保證正確，只代表切點沒有明顯漏句或重複。
+    """
+    from app.rolling import check_span, compare_cut
+
+    before, tail = previous_block
+    cut = block.offset_sec
+    span = check_span(before, emitted, cut, settings.cut_check_sec)
+    if span is None:
+        return None
+    start, end, covered = span
+    pad = CUT_CHECK_PAD_SEC
+    tail_start = cut - len(tail) / SAMPLE_RATE
+    head_audio = tail[max(0, int(round((start - pad - tail_start) * SAMPLE_RATE))) :]
+    needed = max(0, int(round((end + pad - cut) * SAMPLE_RATE)))
+    tail_audio = block.audio[:needed]
+    if needed > tail_audio.size:
+        tail_audio = np.concatenate([tail_audio, block.right_context[: needed - tail_audio.size]])
+    window = np.concatenate([head_audio, tail_audio])
+    if window.size == 0:
+        return None
+    opts = {
+        **options,
+        "language": language,
+        "initial_prompt": base_prompt,
+        "condition_on_previous_text": False,
+    }
+    segments, _ = model.transcribe(window, **opts)
+    texts = []
+    for segment in controlled_segments(segments, cancelled):
+        if cancelled():
+            return None
+        texts.append(segment.text.strip())
+    raw = " ".join(t for t in texts if t)
+    reasons, score = compare_cut([s.raw_text for s in covered], raw)
+    return {
+        "cut_sec": round(cut, 3),
+        "start_sec": round(start, 3),
+        "end_sec": round(end, 3),
+        "segment_ids": [s.segment_id for s in covered],
+        "agree": not reasons,
+        "reasons": reasons,
+        "score": score,
+        "raw_text": raw,
+        "text": convert_text(raw, request.traditional),
+    }

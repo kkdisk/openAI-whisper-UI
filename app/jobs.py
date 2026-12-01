@@ -24,6 +24,7 @@ from app.schemas import (
     AppError,
     Continuation,
     ContinueRequest,
+    CutCheck,
     ExecutionState,
     JobMeta,
     JobRequest,
@@ -462,6 +463,9 @@ class JobManager:
                         self.save(meta)
                     elif kind == "warning":
                         meta.warnings.append(str(payload["code"])[:200])
+                        self.save(meta)
+                    elif kind == "cut_check":
+                        meta.cut_checks.append(CutCheck.model_validate(payload))
                         self.save(meta)
                     elif kind == "info":
                         meta.duration_sec = payload["duration_sec"]

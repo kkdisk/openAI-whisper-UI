@@ -6,7 +6,7 @@ from importlib.resources import files
 
 from opencc import OpenCC
 
-from app.rolling import MINOR_END_OVERSHOOT_SEC
+from app.rolling import CUT_CHECK_REASONS, MINOR_END_OVERSHOOT_SEC
 from app.schemas import AppError, JobMeta, Status, TranscriptSegment
 
 _converter = OpenCC("s2t")
@@ -90,39 +90,59 @@ _FORCED = re.compile(r"^boundary_forced@(-?\d+(?:\.\d+)?)$")
 REVIEW_SNAP_SEC = 30
 
 
-def boundary_review(meta: JobMeta) -> tuple[list[float], int]:
-    """回傳（需優先回聽的位置, 無法定位的時間調整數）。
+def boundary_review(meta: JobMeta) -> tuple[dict[float, list[str]], set[float], int]:
+    """回傳（需優先回聽的位置與原因, 核對一致的切點, 無法定位的時間調整數）。
 
     位置盡量對齊最近切點；舊版 timestamp_adjusted 只有塊內相對秒數，無法定位。
+    已核對一致的切點不再因時間調整或強制切塊列出；核對不一致則一定列出。
     """
     cuts = meta.boundaries_sec
-    flagged: set[float] = set()
+    agreed = {c.cut_sec for c in meta.cut_checks if c.agree}
+    flagged: dict[float, list[str]] = {}
+
+    def flag(at: float, reason: str):
+        reasons = flagged.setdefault(at, [])
+        if reason not in reasons:
+            reasons.append(reason)
+
     unplaced = 0
     for code in meta.warnings:
-        match = _FORCED.match(code) or _ADJUSTED.match(code)
+        forced = _FORCED.match(code)
+        match = forced or _ADJUSTED.match(code)
         if match is None:
             unplaced += code.startswith("timestamp_adjusted@")
             continue
         at = float(match[1])
         near = min(cuts, key=lambda cut: abs(cut - at), default=None)
-        flagged.add(near if near is not None and abs(near - at) <= REVIEW_SNAP_SEC else at)
-    return sorted(flagged), unplaced
+        at = near if near is not None and abs(near - at) <= REVIEW_SNAP_SEC else at
+        if at not in agreed:
+            flag(at, "強制切塊" if forced else "時間調整")
+    for check in meta.cut_checks:
+        if not check.agree:
+            found = "、".join(CUT_CHECK_REASONS.get(r, r) for r in check.reasons)
+            flag(check.cut_sec, f"核對：{found}" if found else "核對不一致")
+    return dict(sorted(flagged.items())), agreed, unplaced
 
 
 def rolling_summary(meta: JobMeta) -> str:
-    flagged, unplaced = boundary_review(meta)
-    cuts = len(meta.boundaries_sec)
-    parts = [f"分段辨識：rolling，區塊約 {meta.block_sec:g} 秒，切點 {cuts} 個"]
+    flagged, agreed, unplaced = boundary_review(meta)
+    cuts = set(meta.boundaries_sec)
+    parts = [f"分段辨識：rolling，區塊約 {meta.block_sec:g} 秒，切點 {len(cuts)} 個"]
     if flagged:
-        parts.append(
-            f"請優先回聽 {'、'.join(timestamp(at) for at in flagged)}（時間調整或強制切塊）"
+        listed = "、".join(
+            f"{timestamp(at)}（{'、'.join(reasons)}）" for at, reasons in flagged.items()
         )
+        parts.append(f"請優先回聽 {listed}")
+    verified = len(cuts & agreed)
+    if verified:
+        parts.append(f"{verified} 個切點已自動核對一致")
     if unplaced:
         parts.append(f"另有 {unplaced} 段時間調整無法定位（舊版紀錄），請回聽各切點")
-    elif cuts:
-        rest = len(set(meta.boundaries_sec) - set(flagged))
+    else:
+        rest = len(cuts - set(flagged) - agreed)
         if rest:
-            parts.append(f"{'其餘 ' if flagged else ''}{rest} 個切點未偵測到時間異常")
+            prefix = "其餘 " if flagged or verified else ""
+            parts.append(f"{prefix}{rest} 個切點未偵測到時間異常")
     if meta.end_clamped_count:
         parts.append(
             f"{meta.end_clamped_count} 段結尾略超出切點（{MINOR_END_OVERSHOOT_SEC:g} 秒內），"

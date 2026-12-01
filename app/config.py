@@ -50,6 +50,10 @@ class Settings:
     min_gap_sec: float = 0.3
     language_lock_min_speech_sec: float = 2.0
     prev_context_tokens: int | None = None
+    # B：切點後多送給模型的秒數，只作後文參考；0 為關閉。
+    lookahead_sec: float = 5.0
+    # C：與切點前後這麼多秒重疊的完整片段獨立重辨識比對；0 為關閉。
+    cut_check_sec: float = 15.0
     rolling_max_duration_sec: int = 12 * 3600
 
     def __post_init__(self):

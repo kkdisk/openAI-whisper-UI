@@ -4,8 +4,9 @@
 本模組的錯誤碼與訊息刻意與 app.transcriber.decode_media 一致。
 """
 
+import re
 from collections.abc import Callable, Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import numpy as np
@@ -34,8 +35,11 @@ class Cut:
 @dataclass(frozen=True)
 class AudioBlock:
     offset_samples: int
-    audio: np.ndarray  # float32, 16 kHz mono
+    audio: np.ndarray  # float32, 16 kHz mono；本塊負責的範圍，到切點為止
     forced_cut: bool  # 本塊結尾是強制切點；最後一塊恆為 False
+    # 切點之後的音訊，只供模型參考後文，避免塊尾落在補白處而自行生成文字；
+    # 起點落在這段的片段屬於下一塊，不輸出。最後一塊為空。
+    right_context: np.ndarray = field(default_factory=lambda: np.zeros(0, dtype=np.float32))
 
     @property
     def offset_sec(self) -> float:
@@ -145,14 +149,18 @@ def iter_audio_blocks(
     speech_fn: SpeechFn = silero_speech,
     start_sec: float = 0.0,
     stats: dict | None = None,
+    lookahead_sec: float = 0.0,
 ) -> Iterator[AudioBlock]:
-    """串流切塊；緩衝上限約為 block_sec 加上一塊的殘餘，與總長無關。
+    """串流切塊；緩衝上限約為 block_sec＋lookahead_sec 加上一塊的殘餘，與總長無關。
 
     start_sec 之前的樣本只計數不保留（H50a 續跑）；offset 仍以原檔為準。
     stats 若提供，會持續更新 total_samples（全檔樣本數，含 start_sec 之前）。
+    lookahead_sec > 0 時，等緩衝足以在切點後再取這麼長才切塊，並附在 right_context；
+    切點後的音訊仍完整留給下一塊，區塊本身範圍不變。
     """
     block = int(block_sec * SAMPLE_RATE)
     search = int(search_sec * SAMPLE_RATE)
+    lookahead = max(0, int(lookahead_sec * SAMPLE_RATE))
     if not 0 < search < block:
         raise ValueError("search_sec 須大於 0 且小於 block_sec")
     start = max(0, int(round(start_sec * SAMPLE_RATE)))
@@ -169,12 +177,12 @@ def iter_audio_blocks(
         array = array[max(0, start - total) :]
         pending.append(array)
         buffered += array.size
-        while buffered >= block:
+        while buffered >= block + lookahead:
             buffer = np.concatenate(pending)
             window_start = block - search
             cut = find_cut(buffer[window_start:block], min_gap_sec, speech_fn)
             split = window_start + cut.index
-            yield AudioBlock(offset, buffer[:split], cut.forced)
+            yield AudioBlock(offset, buffer[:split], cut.forced, buffer[split : split + lookahead])
             offset += split
             pending, buffered = [buffer[split:]], buffer.size - split
     if buffered:
@@ -256,6 +264,24 @@ def is_minor_end_clamp(start_rel: float, end_rel: float, block_length: float, la
     return 0 <= start_rel < block_length < end_rel <= block_length + MINOR_END_OVERSHOOT_SEC
 
 
+def trim_at_cut(segment, block_length: float) -> tuple[float, float, str] | None:
+    """B：只保留中點在切點前的字；整段都在切點後回傳 None。
+
+    有後文時模型常把切點前後的話併成一段，只看片段起點會讓切點後的字重複出現在
+    下一塊。需要 word_timestamps；沒有逐字資訊時原樣保留。
+    回傳塊內相對的（起點, 結尾, 文字）。
+    """
+    words = getattr(segment, "words", None)
+    if not words or segment.end <= block_length:
+        return segment.start, segment.end, segment.text
+    kept = [w for w in words if (w.start + w.end) / 2 < block_length]
+    if not kept:
+        return None
+    if len(kept) == len(words):
+        return segment.start, segment.end, segment.text
+    return segment.start, min(kept[-1].end, block_length), "".join(w.word for w in kept)
+
+
 def context_prompt(
     base_prompt: str,
     previous_text: str,
@@ -293,3 +319,103 @@ class LanguageLock:
         if self.mode == "auto" and self.locked is None:
             if duration_after_vad >= self.min_speech_sec:
                 self.locked = detected
+
+
+# --- 切點核對（C）：獨立重辨識切點附近，與接起來的結果比對 --------------------
+
+# 核對片段至少要有這麼多字，比例才有意義；兩邊都更短時視為一致。
+CUT_CHECK_MIN_CHARS = 4
+# 以下判定依實錄 20261201 九個切點的 turbo 結果訂定（見 tasks/validation.md），待更多樣本校準。
+# 接起來的某一段在核對版本中幾乎找不到：多為塊尾生成或錯置的文字。
+CUT_CHECK_SEGMENT_MIN = 0.3
+# 核對版本中段有連續這麼多字不在接起來的稿中：可能漏句。頭尾不算，
+# 範圍以片段時間戳界定，核對版本常多出邊界外一兩句（實錄 clip_06）。
+CUT_CHECK_MISSING_CHARS = 8
+# 相鄰重複至少這麼多字才算；更短的多是講者口語本身的重複（實錄 clip_05「那你B3那你B3」）。
+_REPEAT = re.compile(r"(.{6,})\1")
+CUT_CHECK_REASONS = {"generated": "生成或錯置", "missing": "漏句", "repeated": "重複"}
+
+
+@dataclass(frozen=True)
+class EmittedSegment:
+    segment_id: int
+    start_sec: float  # 原檔絕對時間（已調整）
+    end_sec: float
+    raw_text: str
+
+
+def check_span(
+    before: list[EmittedSegment], after: list[EmittedSegment], cut_sec: float, check_sec: float
+) -> tuple[float, float, list[EmittedSegment]] | None:
+    """以完整片段界定切點核對範圍，替換時才不會切到片段中間。
+
+    取與 [cut − check_sec, cut + check_sec] 重疊的連續片段：上一塊從尾端往前、
+    下一塊從開頭往後。下一塊開頭常是長達 20～30 秒的片段，以重疊而非包含判斷，
+    才不會把切點後的漏句或重複排除在外。兩邊都沒有片段時回傳 None。
+    """
+    head: list[EmittedSegment] = []
+    for segment in reversed(before):
+        if not np.isfinite(segment.end_sec) or segment.end_sec <= cut_sec - check_sec:
+            break
+        head.insert(0, segment)
+    tail: list[EmittedSegment] = []
+    for segment in after:
+        if not np.isfinite(segment.start_sec) or segment.start_sec >= cut_sec + check_sec:
+            break
+        tail.append(segment)
+    if not head and not tail:
+        return None
+    start = head[0].start_sec if head else cut_sec
+    end = max(tail[-1].end_sec if tail else cut_sec, cut_sec)
+    return min(start, cut_sec), end, head + tail
+
+
+def normalize_text(text: str) -> str:
+    """只比對文字與數字；標點、空白與大小寫差異不算不一致。"""
+    return "".join(c.lower() for c in text if c.isalnum())
+
+
+def _matches(part: str, whole: str):
+    from difflib import SequenceMatcher
+
+    return SequenceMatcher(None, part, whole, autojunk=False).get_matching_blocks()
+
+
+def _coverage(part: str, whole: str) -> float:
+    if not part:
+        return 1.0
+    return sum(block.size for block in _matches(part, whole)) / len(part)
+
+
+def _longest_interior_unmatched(part: str, whole: str) -> int:
+    """part 中夾在兩段相符文字之間、未被 whole 對到的最長連續字數；頭尾不算。"""
+    longest, previous_end = 0, None
+    for block in _matches(part, whole):
+        if block.size == 0:
+            continue  # 結尾哨兵
+        if previous_end is not None:
+            longest = max(longest, block.a - previous_end)
+        previous_end = block.a + block.size
+    return longest
+
+
+def compare_cut(segments: list[str], verify: str) -> tuple[list[str], float]:
+    """回傳（不一致原因, 整體相符率）；原因為空代表一致。
+
+    整體相符率對長段落中的短生成句（如「謝謝大家」）不敏感，卻會被模型本身的
+    用字差異拉低，因此只作參考；判定改看單一片段、連續缺字與重複。
+    """
+    texts = [normalize_text(text) for text in segments]
+    stitched, checked = "".join(texts), normalize_text(verify)
+    score = round(min(_coverage(stitched, checked), _coverage(checked, stitched)), 3)
+    if len(stitched) < CUT_CHECK_MIN_CHARS and len(checked) < CUT_CHECK_MIN_CHARS:
+        return [], score
+    reasons = []
+    if any(len(t) >= 2 and _coverage(t, checked) < CUT_CHECK_SEGMENT_MIN for t in texts):
+        reasons.append("generated")
+    if _longest_interior_unmatched(checked, stitched) >= CUT_CHECK_MISSING_CHARS:
+        reasons.append("missing")
+    adjacent = any(a and a == b for a, b in zip(texts, texts[1:], strict=False))
+    if adjacent or (_REPEAT.search(stitched) and not _REPEAT.search(checked)):
+        reasons.append("repeated")
+    return reasons, score

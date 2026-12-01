@@ -97,6 +97,21 @@ class TranscriptSegment(BaseModel):
     outside_audio: bool = False
 
 
+class CutCheck(BaseModel):
+    """切點核對：切點前後完整片段範圍的獨立重辨識結果。"""
+
+    cut_sec: float
+    start_sec: float
+    end_sec: float
+    segment_ids: list[int]
+    agree: bool
+    # generated／missing／repeated，見 app.rolling.CUT_CHECK_REASONS；舊紀錄沒有此欄位。
+    reasons: list[str] = Field(default_factory=list)
+    score: float
+    raw_text: str = Field(max_length=12000)
+    text: str = Field(max_length=12000)
+
+
 class ErrorResponse(BaseModel):
     code: str
     message: str
@@ -149,6 +164,7 @@ class JobMeta(BaseModel):
     boundaries_sec: list[float] = Field(default_factory=list)
     # 結尾略超出切點、已自動截齊的片段數；屬正常誤差，不列入 warnings。
     end_clamped_count: int = 0
+    cut_checks: list[CutCheck] = Field(default_factory=list)
     detected_language: str | None = None
 
 
