@@ -4,6 +4,7 @@
   python scripts/benchmark_cuts.py extract SOURCE --job JOB_ID --output temp\\cuts
       [--reference 既有逐字稿.md]
   python scripts/benchmark_cuts.py run temp\\cuts --model large-v3-turbo --threads 8
+  python scripts/benchmark_cuts.py run temp\\cuts --model breeze-asr-25 --device cuda
   python scripts/benchmark_cuts.py report temp\\cuts
 
 extract 依任務紀錄的切點，為每個切點裁出 clip_block_sec + tail_sec 秒的 16 kHz WAV。
@@ -96,6 +97,28 @@ def extract_clips(source: Path, windows, output: Path, cancelled=lambda: False):
     return counts
 
 
+def run_label(model: str, device: str) -> str:
+    """結果檔名與報告用的組別名；CPU 維持原檔名，與既有結果相容。"""
+    return model if device == "cpu" else f"{model}-{device}"
+
+
+def actual_device(events) -> dict:
+    """取最後一次 device 事件：載入模型後回報的實際裝置與精度。"""
+    payload = next((p for k, p in reversed(events) if k == "device"), {})
+    return {
+        "actual_device": payload.get("actual_device"),
+        "actual_device_index": payload.get("actual_device_index"),
+        "compute_type": payload.get("compute_type"),
+    }
+
+
+def device_text(result: dict) -> str:
+    device = result.get("actual_device") or "未記錄"
+    if result.get("actual_device_index") is not None:
+        device += f":{result['actual_device_index']}"
+    return f"{device}／{result['compute_type']}" if result.get("compute_type") else device
+
+
 def verdict(check) -> str:
     """一致，或不一致的原因；舊結果沒有 reasons。"""
     if check["agree"]:
@@ -179,15 +202,18 @@ def command_run(args):
         source_name="clip.wav",
         expected_bytes=1,
         model=args.model,
-        device="cpu",
+        device=args.device,
+        compute_type=args.compute_type,
+        device_index=args.device_index,
         cpu_threads=args.threads,
         language=args.language,
         terms=args.terms,
     )
     names = args.clips or [c["name"] for c in manifest["clips"]]
+    label = run_label(args.model, args.device)
     for name in names:
         for profile in args.profiles:
-            target = results / f"{name}__{args.model}__{profile}.json"
+            target = results / f"{name}__{label}__{profile}.json"
             if target.exists():
                 print(f"略過已完成：{target.name}", flush=True)
                 continue
@@ -208,14 +234,21 @@ def command_run(args):
                 lambda: False,
             )
             elapsed = time.perf_counter() - started
+            device = actual_device(events)
             checks = [p for k, p in events if k == "cut_check"]
             summary = "、".join(verdict(c) for c in checks)
-            print(f"{name} {profile}: {elapsed:.0f} 秒；核對 {summary or '無'}", flush=True)
+            print(
+                f"{name} {profile}（{device_text(device)}）："
+                f"{elapsed:.0f} 秒；核對 {summary or '無'}",
+                flush=True,
+            )
             target.write_text(
                 json.dumps(
                     {
                         "profile": profile,
                         "model": args.model,
+                        "label": label,
+                        **device,
                         "elapsed_sec": elapsed,
                         "settings": PROFILES[profile],
                         "events": events,
@@ -287,15 +320,18 @@ def command_report(args):
         for path in sorted((args.directory / "results").glob(f"{clip['name']}__*.json")):
             result = json.loads(path.read_text("utf-8"))
             s = summarize(clip, result)
+            label = result.get("label", result["model"])
+            device = device_text(actual_device(result["events"]))
+            group = f"{result['profile']}／{label}（{device}）"
             checks = "、".join(verdict(c) for c in s["checks"]) or "—"
             reproduced = timestamp(s["cut_sec"]) if s["cut_sec"] is not None else "—"
             same = "" if s["cut_sec"] is None or abs(s["cut_sec"] - cut) < 0.01 else "（不同）"
             table.append(
                 f"| {clip['name']} | {timestamp(cut)} | {reproduced}{same} | "
-                f"{result['profile']}／{result['model']} | {s['adjusted']} | {s['end_clamped']} | "
+                f"{group} | {s['adjusted']} | {s['end_clamped']} | "
                 f"{s['outside']} | {checks} | {s['elapsed_sec']:.0f} 秒 |"
             )
-            details += ["", f"{result['profile']}／{result['model']}："]
+            details += ["", f"{group}："]
             details += segment_lines(s["segments"], lo, hi)
             for check in s["checks"]:
                 details.append(
@@ -324,6 +360,10 @@ def main(argv=None):
     run.add_argument("directory", type=Path)
     run.add_argument("--model", choices=TRANSCRIPTION_MODELS, default="large-v3-turbo")
     run.add_argument("--threads", type=int, choices=(4, 6, 8), default=8)
+    # 刻意不提供 auto：指定 cuda 失敗時直接報錯，不讓 GPU 組以 CPU 結果冒充。
+    run.add_argument("--device", choices=("cpu", "cuda"), default="cpu")
+    run.add_argument("--compute-type", choices=("auto", "int8_float16", "float16"), default="auto")
+    run.add_argument("--device-index", type=int, default=0)
     run.add_argument("--language", default="zh")
     run.add_argument("--terms", default="")
     run.add_argument("--search", type=float, default=30)

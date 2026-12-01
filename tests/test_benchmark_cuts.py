@@ -59,3 +59,109 @@ def test_clip_reproduces_original_cut(tmp_path):
     bench.extract_clips(source, [(start, end)], tmp_path)
     clip = list(iter_audio_blocks(tmp_path / "clip_01.wav", 10, 5, 60, speech_fn=speech))
     assert start + len(clip[0].audio) / SAMPLE_RATE == cut
+
+
+def test_device_helpers():
+    assert bench.run_label("large-v3-turbo", "cpu") == "large-v3-turbo"  # 與既有結果檔名相容
+    assert bench.run_label("breeze-asr-25", "cuda") == "breeze-asr-25-cuda"
+    events = [
+        ["device", {"actual_device": "cuda", "actual_device_index": 0, "compute_type": "auto"}],
+        ["status", {"status": "loading_model"}],
+        [
+            "device",
+            {"actual_device": "cuda", "actual_device_index": 0, "compute_type": "int8_float16"},
+        ],
+    ]
+    device = bench.actual_device(events)
+    assert device == {
+        "actual_device": "cuda",
+        "actual_device_index": 0,
+        "compute_type": "int8_float16",
+    }
+    assert bench.device_text(device) == "cuda:0／int8_float16"
+    assert bench.device_text(bench.actual_device([])) == "未記錄"
+
+
+def test_run_on_cuda_records_device_and_keeps_cpu_results(tmp_path, monkeypatch):
+    import json
+
+    from app import transcriber
+
+    directory = tmp_path / "cuts"
+    directory.mkdir()
+    manifest = {
+        "source_name": "a.m4a",
+        "source_sha256": "0" * 64,
+        "job_id": "j",
+        "original_model": "large-v3-turbo",
+        "original_block_sec": 600,
+        "clip_block_sec": 120,
+        "tail_sec": 80,
+        "reference_name": None,
+        "clips": [
+            {
+                "name": "clip_01",
+                "original_block_start_sec": 0,
+                "original_cut_sec": 100.0,
+                "clip_start_sec": 0.0,
+                "clip_end_sec": 200.0,
+                "samples": 1,
+                "original_segments": [],
+                "reference": [],
+            }
+        ],
+    }
+    (directory / "manifest.json").write_text(json.dumps(manifest), "utf-8")
+    (directory / "results").mkdir()
+    cpu_result = directory / "results" / "clip_01__breeze-asr-25__lookahead.json"
+    cpu_result.write_text(
+        json.dumps(
+            {"profile": "lookahead", "model": "breeze-asr-25", "elapsed_sec": 1, "events": []}
+        ),
+        "utf-8",
+    )
+    seen = []
+
+    def fake(path, request, settings, emit, cancelled):
+        seen.append((request, settings))
+        emit(
+            "device",
+            {
+                "actual_device": "cuda",
+                "actual_device_index": 1,
+                "compute_type": "float16",
+                "fallback_reason": None,
+            },
+        )
+        emit("block", {"index": 0, "offset_sec": 0.0, "duration_sec": 100.0, "last": False})
+        emit("block", {"index": 1, "offset_sec": 100.0, "duration_sec": 100.0, "last": True})
+
+    monkeypatch.setattr(transcriber, "transcribe", fake)
+    bench.main(
+        [
+            "run",
+            str(directory),
+            "--model",
+            "breeze-asr-25",
+            "--device",
+            "cuda",
+            "--compute-type",
+            "float16",
+            "--device-index",
+            "1",
+            "--profiles",
+            "lookahead",
+        ]
+    )
+    request, settings = seen[0]
+    assert (request.device, request.compute_type, request.device_index) == ("cuda", "float16", 1)
+    assert settings.lookahead_sec == 5.0
+    result = json.loads(
+        (directory / "results" / "clip_01__breeze-asr-25-cuda__lookahead.json").read_text("utf-8")
+    )
+    assert result["label"] == "breeze-asr-25-cuda" and result["compute_type"] == "float16"
+    assert json.loads(cpu_result.read_text("utf-8"))["elapsed_sec"] == 1  # CPU 結果不被覆蓋
+    bench.main(["report", str(directory)])
+    report = (directory / "report.md").read_text("utf-8")
+    assert "lookahead／breeze-asr-25-cuda（cuda:1／float16）" in report
+    assert "lookahead／breeze-asr-25（未記錄）" in report  # 舊結果沒有裝置事件也能列出

@@ -2,7 +2,12 @@
 
 Windows 本機 Web UI，使用 faster-whisper CPU INT8 或 NVIDIA GPU 辨識中文及英文專有名詞。主要輸出帶時間戳 TXT 與附 AI 整理指示的 Markdown，另可下載 SRT。音檔及文字不會由本工具上傳外部服務。
 
-目前版本：**v0.8.0**。v0.8.0 新增如下：
+目前版本：**v0.8.1**。v0.8.1 修正如下：
+
+- 比較工具 `benchmark_cuts.py run` 新增 `--device cuda`、`--compute-type` 與 `--device-index`，可在 GPU 上跑 Breeze 等模型；GPU 結果另存，不覆蓋 CPU 結果，報告標示每組實際的裝置與精度。
+- 修正 v0.8.0 README 中 `benchmark_cuts.py` 範例指令的路徑（`scripts\` 後的字元被誤存為控制字元，照抄無法執行）。
+
+v0.8.0 新增如下：
 
 - **切點後文參考**：分段辨識時每塊多送切點後 5 秒音訊給模型參考，並按逐字時間戳只保留切點前的字。實錄 9 個切點中，塊尾自行生成的文字（「謝謝大家」「中文字幕」、連續重複的「好」等）從 6 處降為 0 處；辨識時間約增加兩成。
 - **切點自動核對**：每個切點前後的完整片段單獨重新辨識一次並比對，依「生成或錯置／漏句／重複」列出需回聽的切點，其餘標為已自動核對一致。不一致時逐字稿附上核對版本，可一鍵採用。核對版本本身也可能出錯，會有誤報。
@@ -142,12 +147,13 @@ auto 對首段保存前可分類的 CUDA 裝置／精度／DLL／顯存故障，
 切點處理（後文參考 B、切點核對 C）可用實際錄音比較：依已完成的分段任務切點，每個切點裁出 200 秒片段，以 `block_sec=120` 重跑，切點搜尋視窗與原執行相同、會切在同一位置。可附上本工具匯出的 TXT／MD 作參考稿（例如 GPU 上的 Breeze 結果）：
 
 ```powershell
-.\.venv\Scripts\python.exe scriptsenchmark_cuts.py extract 原始錄音.m4a --job <任務 ID> --reference 參考逐字稿.md --output temp\cuts
-.\.venv\Scripts\python.exe scriptsenchmark_cuts.py run temp\cuts --model large-v3-turbo --threads 8
-.\.venv\Scripts\python.exe scriptsenchmark_cuts.py report temp\cuts
+.\.venv\Scripts\python.exe scripts\benchmark_cuts.py extract 原始錄音.m4a --job <任務 ID> --reference 參考逐字稿.md --output temp\cuts
+.\.venv\Scripts\python.exe scripts\benchmark_cuts.py run temp\cuts --model large-v3-turbo --threads 8
+.\.venv\Scripts\python.exe scripts\benchmark_cuts.py run temp\cuts --model breeze-asr-25 --device cuda
+.\.venv\Scripts\python.exe scripts\benchmark_cuts.py report temp\cuts
 ```
 
-`run` 對每段跑 baseline（無後文參考）與 lookahead（後文 5 秒）兩組，兩組都做切點核對；已完成的結果會略過，可中斷後續跑。`report` 輸出 `report.md`，並列原執行、參考稿與兩組在切點前後 20 秒的文字及核對結果。輸出含會議錄音與逐字稿，請放在 `temp/`。
+`run` 對每段跑 baseline（無後文參考）與 lookahead（後文 5 秒）兩組，兩組都做切點核對；已完成的結果會略過，可中斷後續跑。`--device cuda` 可加 `--compute-type int8_float16`（或 `float16`）與 `--device-index`，與其他比較工具一樣不自動回退，GPU 失敗時直接報錯。GPU 結果另存為 `<模型>-cuda`，不覆蓋 CPU 結果；報告會標示每組實際的裝置與精度。裁好的片段目錄可整個複製到 GPU 電腦上執行 `run` 與 `report`，不需要原始錄音或任務資料。`report` 輸出 `report.md`，並列原執行、參考稿與兩組在切點前後 20 秒的文字及核對結果。輸出含會議錄音與逐字稿，請放在 `temp/`。
 
 檔案上限 4 GiB，使用第一條音軌。音軌上限：預設的分段辨識為 12 小時，整段辨識（`WHISPER_SEGMENTATION=whole`）為 180 分鐘。這些限制可在 `app/config.py` 調整；媒體編碼是否可解碼仍需實際檢查。專有名詞用來提示模型，不會強制替換；完整提示超過 200 tokens 會顯示縮短提示，字數不等於 token 數。
 
