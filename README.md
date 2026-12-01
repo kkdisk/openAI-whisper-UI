@@ -2,7 +2,13 @@
 
 Windows 本機 Web UI，使用 faster-whisper CPU INT8 或 NVIDIA GPU 辨識中文及英文專有名詞。主要輸出帶時間戳 TXT 與附 AI 整理指示的 Markdown，另可下載 SRT。音檔及文字不會由本工具上傳外部服務。
 
-目前版本：**v0.7.0**。v0.7.0 新增如下：
+目前版本：**v0.7.1**。v0.7.1 修正如下：
+
+- 啟動時若任務的 `metadata.json` 無法讀取（寫到一半，或含新版程式才認得的欄位值），原檔改名保留為 `metadata.corrupt-<時間>.json`，不再被「壞損任務」佔位資料覆蓋。
+- `segments.jsonl` 的修復改為原子替換，寫入失敗時原檔不變。中段損毀或片段序號跳號時，改寫前先將原檔備份為 `segments.corrupt-<時間>.jsonl`；一般的尾端殘行仍直接截掉，不產生備份。
+- metadata、片段檔與修訂檔共用同一套原子寫入；修訂檔也會在 Windows 暫時鎖檔時重試。
+
+v0.7.0 新增如下：
 
 - **Breeze-ASR-25 模型**：MediaTek 針對台灣華語與中英夾雜微調的模型，以 `prepare_models.py --model breeze-asr-25` 準備。五分鐘合成中英測試的錯誤率遠低於 turbo，但在 CPU 上約需錄音長度的 4.7 倍時間，建議搭配 NVIDIA GPU。選用時若裝置為 CPU 或自動，UI 會顯示速度警告。尚未用真實會議錄音驗收。
 - 比較工具 `benchmark_transcription.py` 新增 `--language`。

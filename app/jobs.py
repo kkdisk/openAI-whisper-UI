@@ -1,5 +1,6 @@
 """主程序唯一持有任務狀態與磁碟結果。"""
 
+import io
 import logging
 import math
 import multiprocessing as mp
@@ -30,6 +31,7 @@ from app.schemas import (
     TranscriptSegment,
     now_iso,
 )
+from app.storage import atomic_write_bytes, atomic_write_text, preserve_copy, preserve_corrupt
 from app.transcriber import transcribe
 
 
@@ -92,21 +94,10 @@ class JobManager:
 
     def save(self, meta):
         meta.updated_at = now_iso()
-        directory = self.directory(meta.job_id)
-        temp = directory / "metadata.tmp"
-        with temp.open("w", encoding="utf-8") as handle:
-            handle.write(self.timing_snapshot(meta).model_dump_json(indent=2))
-            handle.flush()
-            os.fsync(handle.fileno())
-        # Windows 讀取者／掃描器短暫持有檔案時，原子替換可能暫時被拒絕。
-        for attempt in range(6):
-            try:
-                os.replace(temp, directory / "metadata.json")
-                break
-            except PermissionError:
-                if attempt == 5:
-                    raise
-                time.sleep(0.02 * (attempt + 1))
+        atomic_write_text(
+            self.directory(meta.job_id) / "metadata.json",
+            self.timing_snapshot(meta).model_dump_json(indent=2),
+        )
 
     def restore(self):
         for directory in self.settings.jobs_dir.iterdir():
@@ -122,29 +113,21 @@ class JobManager:
                 if meta.job_id != directory.name:
                     raise ValueError
             except Exception:
+                # 原檔可能只是新版欄位或可人工修復；改名保留，不以佔位資料覆蓋。
+                backup = preserve_corrupt(directory / "metadata.json")
+                kept = f"原檔已保留為 {backup.name}；" if backup else ""
                 meta = JobMeta(
                     job_id=directory.name,
                     request=JobRequest(source_name="壞損任務", expected_bytes=1),
                     status=Status.FAILED,
-                    error="任務資訊損毀；可刪除此項目。",
+                    error=f"任務資訊損毀；{kept}可刪除此項目。",
                 )
             rows = []
             path = directory / "segments.jsonl"
             if path.exists():
-                good = bytearray()
-                with path.open("rb") as handle:
-                    for line in handle:
-                        try:
-                            segment = TranscriptSegment.model_validate_json(line)
-                            if segment.segment_id != len(rows) + 1 or not line.endswith(b"\n"):
-                                raise ValueError
-                        except Exception:
-                            warnings.append("片段檔尾端不完整，已保留先前完整片段。")
-                            break
-                        rows.append(segment)
-                        good.extend(line)
-                if warnings:
-                    path.write_bytes(good)
+                rows, warning = self.restore_segments(path)
+                if warning:
+                    warnings.append(warning)
             # 未完成任務可能因 JSONL 先於 metadata 落盤而多出完整片段；
             # 已完成任務的片段數則必須與最後保存的快照一致。
             if meta.status == Status.COMPLETED and len(rows) != meta.segment_count:
@@ -165,6 +148,38 @@ class JobManager:
             self.segments[meta.job_id] = rows
             (directory / "media.upload").unlink(missing_ok=True)
             self.save(meta)
+
+    @staticmethod
+    def restore_segments(path: Path) -> tuple[list[TranscriptSegment], str | None]:
+        """讀回連號完整片段；遇到無法讀取的行時截斷其後，必要時先備份原檔。
+
+        只有最後一行缺換行是正常的寫入中斷，直接截掉；其他情況（中段損毀、
+        序號跳號）可能丟掉有效片段，改寫前先另存原檔供人工救回。
+        """
+        data = path.read_bytes()
+        rows: list[TranscriptSegment] = []
+        good = 0
+        for line in io.BytesIO(data):  # 只以 \n 分行，與寫入端一致
+            try:
+                segment = TranscriptSegment.model_validate_json(line)
+                if segment.segment_id != len(rows) + 1 or not line.endswith(b"\n"):
+                    raise ValueError
+            except Exception:
+                break
+            rows.append(segment)
+            good += len(line)
+        if good == len(data):
+            return rows, None
+        dropped = data[good:]
+        torn_tail = b"\n" not in dropped
+        backup = None if torn_tail else preserve_copy(path, data)
+        atomic_write_bytes(path, data[:good])
+        if backup is None:
+            return rows, "片段檔尾端不完整，已保留先前完整片段。"
+        return rows, (
+            f"片段檔第 {len(rows) + 1} 段起無法讀取，已保留前 {len(rows)} 段；"
+            f"原檔已備份為 {backup.name}。"
+        )
 
     def create(self, request: JobRequest):
         with self.lock:

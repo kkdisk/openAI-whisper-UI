@@ -158,6 +158,118 @@ def test_restore_truncated_jsonl(tmp_path):
     assert restored.get(meta.job_id).warnings
     assert not (directory / "media.upload").exists()
     assert (directory / "segments.jsonl").read_text("utf-8") == valid
+    # 正常的寫入中斷只截掉殘行，不產生備份檔。
+    assert not list(directory.glob("*.corrupt-*"))
+
+
+def segment_line(segment_id):
+    return (
+        f'{{"segment_id":{segment_id},"start_sec":{segment_id},"end_sec":{segment_id + 1},'
+        f'"raw_text":"第{segment_id}段","text":"第{segment_id}段"}}\n'
+    )
+
+
+@pytest.mark.parametrize(
+    "damaged",
+    [
+        "garbage\n",  # 中段整行損毀
+        segment_line(5),  # 序號跳號
+    ],
+)
+def test_restore_mid_file_damage_backs_up_original(tmp_path, damaged):
+    manager = make(tmp_path)
+    meta = manager.create(request())
+    directory = manager.directory(meta.job_id)
+    path = directory / "segments.jsonl"
+    original = (segment_line(1) + damaged + segment_line(2) + segment_line(3)).encode("utf-8")
+    path.write_bytes(original)
+    restored = make(tmp_path)
+    result = restored.get(meta.job_id)
+    assert result.segment_count == 1
+    assert path.read_bytes() == segment_line(1).encode("utf-8")
+    backups = list(directory.glob("segments.corrupt-*.jsonl"))
+    assert len(backups) == 1
+    assert backups[0].read_bytes() == original
+    assert any(backups[0].name in w for w in result.warnings)
+    # 修復後再重啟不會重複備份。
+    make(tmp_path)
+    assert len(list(directory.glob("segments.corrupt-*.jsonl"))) == 1
+
+
+def test_restore_segment_repair_failure_keeps_original(tmp_path, monkeypatch):
+    from app import storage
+
+    manager = make(tmp_path)
+    meta = manager.create(request())
+    directory = manager.directory(meta.job_id)
+    path = directory / "segments.jsonl"
+    original = (segment_line(1) + "garbage\n" + segment_line(2)).encode("utf-8")
+    path.write_bytes(original)
+
+    def fail(*args):
+        raise PermissionError("locked")
+
+    monkeypatch.setattr(storage.os, "replace", fail)
+    monkeypatch.setattr(storage.time, "sleep", lambda _: None)
+    with pytest.raises(PermissionError):
+        make(tmp_path)
+    assert path.read_bytes() == original
+    assert not (directory / "segments.jsonl.tmp").exists()
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        b'{"schema_version": 1, "job_id": ',  # 寫到一半
+        None,  # 新版欄位值：舊版程式無法驗證
+    ],
+)
+def test_restore_corrupt_metadata_preserves_original(tmp_path, content):
+    manager = make(tmp_path)
+    meta = manager.create(request())
+    manager.finish(meta.job_id, Status.COMPLETED)
+    directory = manager.directory(meta.job_id)
+    path = directory / "metadata.json"
+    if content is None:
+        content = path.read_bytes().replace(b'"segmentation": "whole"', b'"segmentation": "future"')
+        assert b"future" in content
+    path.write_bytes(content)
+    restored = make(tmp_path)
+    result = restored.get(meta.job_id)
+    assert result.status == Status.FAILED
+    backups = list(directory.glob("metadata.corrupt-*.json"))
+    assert len(backups) == 1
+    assert backups[0].read_bytes() == content
+    assert backups[0].name in result.error
+    # 佔位資料可讀，再次重啟不會把佔位檔當成損毀而重複備份。
+    make(tmp_path)
+    assert len(list(directory.glob("metadata.corrupt-*.json"))) == 1
+
+
+def test_restore_missing_metadata_creates_placeholder_without_backup(tmp_path):
+    manager = make(tmp_path)
+    meta = manager.create(request())
+    directory = manager.directory(meta.job_id)
+    (directory / "metadata.json").unlink()
+    restored = make(tmp_path)
+    assert restored.get(meta.job_id).status == Status.FAILED
+    assert not list(directory.glob("*.corrupt-*"))
+
+
+def test_atomic_write_failure_removes_temp(tmp_path, monkeypatch):
+    from app import storage
+
+    target = tmp_path / "data.json"
+    target.write_text("old", encoding="utf-8")
+
+    def fail(*args):
+        raise OSError("disk")
+
+    monkeypatch.setattr(storage.os, "replace", fail)
+    with pytest.raises(OSError):
+        storage.atomic_write_text(target, "new")
+    assert target.read_text("utf-8") == "old"
+    assert not (tmp_path / "data.json.tmp").exists()
 
 
 @pytest.mark.parametrize("damage", ["missing", "empty", "short", "extra", "partial"])

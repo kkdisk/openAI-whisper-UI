@@ -1,13 +1,13 @@
 """獨立保存人工修訂；呼叫者須持有 JobManager.lock。"""
 
 import math
-import os
 from pathlib import Path
 from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from app.schemas import AppError, TranscriptSegment
+from app.storage import atomic_write_text
 
 
 class RevisionRow(BaseModel):
@@ -74,12 +74,7 @@ def write_revision(directory: Path, originals: list[TranscriptSegment], change: 
     else:
         state.rows[existing] = row
     state.version += 1
-    temp = directory / "revisions.tmp"
-    with temp.open("w", encoding="utf-8") as handle:
-        handle.write(state.model_dump_json())
-        handle.flush()
-        os.fsync(handle.fileno())
-    os.replace(temp, directory / "revisions.json")
+    atomic_write_text(directory / "revisions.json", state.model_dump_json())
     return state
 
 

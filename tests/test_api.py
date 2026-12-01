@@ -110,7 +110,7 @@ def test_revision_conflict_security_and_validation(client):
 
 
 def test_revision_write_failure_preserves_saved_version(client, monkeypatch):
-    from app import revisions
+    from app import storage
 
     c, m = client
     _, url = revision_job(c, m)
@@ -122,7 +122,7 @@ def test_revision_write_failure_preserves_saved_version(client, monkeypatch):
         raise PermissionError("locked")
 
     with monkeypatch.context() as patch:
-        patch.setattr(revisions.os, "replace", fail)
+        patch.setattr(storage.os, "replace", fail)
         with pytest.raises(PermissionError):
             c.put(url, json={"version": 1, "row": {"key": "s:1", "text": "不能保存"}})
     assert c.get(url).json() == original
