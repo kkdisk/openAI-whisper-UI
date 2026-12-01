@@ -220,6 +220,7 @@ def _transcribe_rolling(model, directory, path, request, settings, emit, cancell
         adjust_timestamps,
         context_prompt,
         declared_duration,
+        is_minor_end_clamp,
         iter_audio_blocks,
         with_last,
     )
@@ -268,16 +269,24 @@ def _transcribe_rolling(model, directory, path, request, settings, emit, cancell
         next_offset = None if last else block.offset_sec + block_length
         segments, info = model.transcribe(block.audio, **opts)
         texts = []
+        end_clamped = 0
         for segment in controlled_segments(segments, cancelled):
             if cancelled():
                 return
             start, end, adjusted = adjust_timestamps(
                 segment.start, segment.end, block.offset_sec, next_offset
             )
-            if adjusted:
+            if adjusted and is_minor_end_clamp(segment.start, segment.end, block_length, last):
+                end_clamped += 1
+            elif adjusted:
+                # t= 為原檔絕對時間（調整前）；舊版紀錄為塊內相對秒數，沒有 t=。
                 emit(
                     "warning",
-                    {"code": f"timestamp_adjusted@{next_id}:{segment.start:.2f}-{segment.end:.2f}"},
+                    {
+                        "code": f"timestamp_adjusted@{next_id}:"
+                        f"t={block.offset_sec + segment.start:.2f}-"
+                        f"{block.offset_sec + segment.end:.2f}"
+                    },
                 )
             outside = bool(segment.start >= block_length)
             emit(
@@ -302,6 +311,7 @@ def _transcribe_rolling(model, directory, path, request, settings, emit, cancell
                 "forced_cut": block.forced_cut,
                 "last": last,
                 "locked_language": lock.language if lock.language != was_locked else None,
+                "end_clamped": end_clamped,
             },
         )
     actual = stats.get("total_samples", 0) / 16000

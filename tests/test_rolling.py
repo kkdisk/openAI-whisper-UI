@@ -16,6 +16,7 @@ from app.rolling import (
     adjust_timestamps,
     context_prompt,
     find_cut,
+    is_minor_end_clamp,
     iter_audio_blocks,
     iter_pcm,
 )
@@ -294,6 +295,23 @@ def test_adjust_timestamps(rel, next_offset, expected, adjusted):
 def test_adjust_timestamps_non_finite_kept():
     start, end, changed = adjust_timestamps(1, float("nan"), 600, 1200)
     assert start == 601 and np.isnan(end) and changed is True
+
+
+@pytest.mark.parametrize(
+    ("start", "end", "last", "minor"),
+    [
+        (595.0, 600.02, False, True),  # 實錄常見：結尾超出 0.02 秒
+        (598.0, 601.0, False, True),  # 門檻邊界
+        (598.0, 601.01, False, False),  # 超過 1 秒
+        (600.0, 603.0, False, False),  # 起點已在塊外：塊尾生成
+        (-0.5, 2.0, False, False),  # 起點早於塊頭
+        (595.0, 599.0, False, False),  # 未越界
+        (595.0, 600.5, True, False),  # 最後一塊不截齊
+        (595.0, float("nan"), False, False),
+    ],
+)
+def test_minor_end_clamp(start, end, last, minor):
+    assert is_minor_end_clamp(start, end, 600.0, last) is minor
 
 
 def test_adjusted_segments_still_export_srt():

@@ -147,6 +147,8 @@ class JobMeta(BaseModel):
     segmentation: Literal["whole", "rolling"] = "whole"
     block_sec: float | None = None
     boundaries_sec: list[float] = Field(default_factory=list)
+    # 結尾略超出切點、已自動截齊的片段數；屬正常誤差，不列入 warnings。
+    end_clamped_count: int = 0
     detected_language: str | None = None
 
 

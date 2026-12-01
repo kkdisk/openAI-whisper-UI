@@ -528,7 +528,7 @@ test("outside-audio segments start deleted, stay out of copies and can be restor
 test("warnings are summarized in plain language with positions",async()=>{
   const {evaluate}=setup();await seedEditor(evaluate,"transcribing");
   evaluate(`append({segment_id:2,start_sec:5023.47,end_sec:5023.47,text:"x",outside_audio:true});append({segment_id:3,start_sec:5023.47,end_sec:5023.47,text:"y",outside_audio:true});`);
-  const text=evaluate(`warningSummary(["timestamp_adjusted@1:582.59-583.59","timestamp_adjusted@2:583.59-584.59","timestamp_adjusted@3:584.59-600.59","boundary_forced@3487.1","something_else"])`);
+  const text=evaluate(`warningSummary(["timestamp_adjusted@1:582.59-583.59","timestamp_adjusted@2:t=5023.47-5030.00","timestamp_adjusted@3:584.59-600.59","boundary_forced@3487.1","something_else"])`);
   assert.match(text,/有 3 段時間超出區塊/);
   assert.match(text,/其中 2 段無對應音訊，已自動排除/);
   assert.match(text,/01:23:43/);

@@ -26,6 +26,50 @@ def test_timestamp(seconds, expected):
     assert timestamp(seconds, True) == expected
 
 
+def rolling_meta(warnings, boundaries=(598.5, 1201.0, 1800.0), end_clamped=0):
+    meta, _ = data()
+    return meta.model_copy(
+        update={
+            "segmentation": "rolling",
+            "block_sec": 600,
+            "boundaries_sec": list(boundaries),
+            "warnings": warnings,
+            "end_clamped_count": end_clamped,
+        }
+    )
+
+
+def test_rolling_header_lists_only_flagged_cuts():
+    meta = rolling_meta(
+        [
+            "timestamp_adjusted@12:t=1195.30-1215.00",  # 塊尾生成，靠近 1201.0
+            "timestamp_adjusted@13:t=1199.00-1230.00",  # 同一切點只列一次
+            "boundary_forced@1800.0",
+            "timestamp_adjusted@40:t=3000.00-3002.00",  # 離切點太遠：列出本身時間
+            "something_else",
+        ],
+        end_clamped=4,
+    )
+    header = export(meta, [], "txt")
+    assert "切點 3 個；請優先回聽 00:20:01、00:30:00、00:50:00（時間調整或強制切塊）" in header
+    assert "其餘 1 個切點未偵測到時間異常" in header
+    assert "4 段結尾略超出切點（1 秒內），已自動截齊" in header
+    assert "切點附近請回聽確認" not in header
+
+
+def test_rolling_header_without_anomalies():
+    header = export(rolling_meta([]), [], "txt")
+    assert "切點 3 個；3 個切點未偵測到時間異常" in header
+    assert "請優先回聽" not in header and "截齊" not in header
+
+
+def test_rolling_header_legacy_relative_warnings_are_not_guessed():
+    # 舊版警告為塊內相對秒數，不能當作原檔時間定位。
+    header = export(rolling_meta(["timestamp_adjusted@2:599.00-603.00"]), [], "txt")
+    assert "另有 1 段時間調整無法定位（舊版紀錄），請回聽各切點" in header
+    assert "請優先回聽" not in header and "未偵測到" not in header
+
+
 def test_traditional_and_raw():
     assert convert_text("会议 API GLT-12 30nm") == "會議 API GLT-12 30nm"
     assert convert_text("会议 API", False) == "会议 API"

@@ -157,6 +157,7 @@ def rolling_events_transcribe(path, request, settings, emit, cancelled, resume=N
                 "forced_cut": index == 1,
                 "last": index == 2,
                 "locked_language": "zh" if index == 0 else None,
+                "end_clamped": 1,
             },
         )
     emit("warning", {"code": "timestamp_adjusted@2:599.00-603.00"})

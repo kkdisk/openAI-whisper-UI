@@ -115,7 +115,14 @@ def test_rolling_blocks_offsets_ids_and_prompts(tmp_path, engine):
     edges = [s for s in segments if s["raw_text"] == "越界"]
     assert [e["start_sec"] for e in edges[:2]] == pytest.approx(offsets[1:])
     assert edges[-1]["end_sec"] > 50  # 最後一塊不裁切
-    assert len([w for w in of(events, "warning") if "timestamp_adjusted" in w["code"]]) == 2
+    adjusted = [w["code"] for w in of(events, "warning") if "timestamp_adjusted" in w["code"]]
+    assert len(adjusted) == 2
+    # 警告記錄原檔絕對時間（調整前）
+    first_edge = next(s for s in segments if s["raw_text"] == "越界")
+    assert adjusted[0] == (
+        f"timestamp_adjusted@{first_edge['segment_id']}:t={offsets[1] + 1:.2f}-{offsets[1] + 3:.2f}"
+    )
+    assert all(b["end_clamped"] == 0 for b in blocks)
     # 第二塊的片段時間換算為原檔時間
     second = [s for s in segments if s["raw_text"].startswith("第1塊")]
     assert second[0]["start_sec"] == pytest.approx(offsets[1])
@@ -204,6 +211,32 @@ def test_whole_mode_unchanged(tmp_path, engine, monkeypatch):
     assert len(engine["engine"].calls) == 1 and of(events, "block") == []
 
 
+class TailEngine(Engine):
+    """每塊最後兩段：一段結尾略超出塊尾（正常截齊），一段超出 3 秒（需警告）。"""
+
+    def transcribe(self, audio, **options):
+        self.calls.append(options)
+        length = len(audio) / SR
+        rows = [
+            SimpleNamespace(start=length - 4, end=length + 0.4, text=" 略超出"),
+            SimpleNamespace(start=length - 1, end=length + 3, text=" 超出較多"),
+        ]
+        return iter(rows), SimpleNamespace(language="zh", duration_after_vad=length)
+
+
+def test_minor_end_overshoot_is_counted_not_warned(tmp_path, engine):
+    engine["engine"] = TailEngine()
+    events = run(tmp_path, rolling())
+    blocks = of(events, "block")
+    assert len(blocks) == 3
+    # 非最後一塊：略超出的計數、超出較多的警告；最後一塊不截齊，兩者皆不處理。
+    assert [b["end_clamped"] for b in blocks] == [1, 1, 0]
+    codes = [w["code"] for w in of(events, "warning")]
+    assert len(codes) == 2 and all(":t=" in code for code in codes)
+    clipped = [s for s in of(events, "segment") if s["raw_text"] == "略超出"]
+    assert clipped[0]["end_sec"] == pytest.approx(blocks[1]["offset_sec"])
+
+
 def test_settings_validation(monkeypatch):
     with pytest.raises(ValueError):
         Settings(segmentation="chunky")
@@ -234,8 +267,11 @@ def test_manager_records_rolling_metadata(tmp_path):
     assert done.detected_language == "zh" and done.duration_sec == 1300
     assert "boundary_forced@1201.0" in done.warnings
     assert any("timestamp_adjusted" in w for w in done.warnings)
+    assert done.end_clamped_count == 3  # 三塊各回報 1 段
     header = export(done, manager.segments[meta.job_id], "txt")
     assert "分段辨識：rolling，區塊約 600 秒，切點 2 個" in header
+    assert "請優先回聽 00:20:01" in header  # 強制切塊
+    assert "3 段結尾略超出切點" in header
     restored = JobManager(settings, rolling_events_transcribe, False)
     assert restored.get(meta.job_id).boundaries_sec == [598.5, 1201.0]
 

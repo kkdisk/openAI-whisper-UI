@@ -458,6 +458,7 @@ class JobManager:
                             meta.warnings.append(f"boundary_forced@{end:.1f}")
                         if payload.get("locked_language"):
                             meta.detected_language = payload["locked_language"]
+                        meta.end_clamped_count += int(payload.get("end_clamped", 0))
                         self.save(meta)
                     elif kind == "warning":
                         meta.warnings.append(str(payload["code"])[:200])

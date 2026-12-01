@@ -6,6 +6,7 @@ from importlib.resources import files
 
 from opencc import OpenCC
 
+from app.rolling import MINOR_END_OVERSHOOT_SEC
 from app.schemas import AppError, JobMeta, Status, TranscriptSegment
 
 _converter = OpenCC("s2t")
@@ -83,6 +84,53 @@ def transcript_body(segments: list[TranscriptSegment], raw: bool = False) -> str
     )
 
 
+_ADJUSTED = re.compile(r"^timestamp_adjusted@\d+:t=(-?\d+(?:\.\d+)?)-")
+_FORCED = re.compile(r"^boundary_forced@(-?\d+(?:\.\d+)?)$")
+# 時間調整或強制切塊離最近切點在此範圍內時，歸到該切點。
+REVIEW_SNAP_SEC = 30
+
+
+def boundary_review(meta: JobMeta) -> tuple[list[float], int]:
+    """回傳（需優先回聽的位置, 無法定位的時間調整數）。
+
+    位置盡量對齊最近切點；舊版 timestamp_adjusted 只有塊內相對秒數，無法定位。
+    """
+    cuts = meta.boundaries_sec
+    flagged: set[float] = set()
+    unplaced = 0
+    for code in meta.warnings:
+        match = _FORCED.match(code) or _ADJUSTED.match(code)
+        if match is None:
+            unplaced += code.startswith("timestamp_adjusted@")
+            continue
+        at = float(match[1])
+        near = min(cuts, key=lambda cut: abs(cut - at), default=None)
+        flagged.add(near if near is not None and abs(near - at) <= REVIEW_SNAP_SEC else at)
+    return sorted(flagged), unplaced
+
+
+def rolling_summary(meta: JobMeta) -> str:
+    flagged, unplaced = boundary_review(meta)
+    cuts = len(meta.boundaries_sec)
+    parts = [f"分段辨識：rolling，區塊約 {meta.block_sec:g} 秒，切點 {cuts} 個"]
+    if flagged:
+        parts.append(
+            f"請優先回聽 {'、'.join(timestamp(at) for at in flagged)}（時間調整或強制切塊）"
+        )
+    if unplaced:
+        parts.append(f"另有 {unplaced} 段時間調整無法定位（舊版紀錄），請回聽各切點")
+    elif cuts:
+        rest = len(set(meta.boundaries_sec) - set(flagged))
+        if rest:
+            parts.append(f"{'其餘 ' if flagged else ''}{rest} 個切點未偵測到時間異常")
+    if meta.end_clamped_count:
+        parts.append(
+            f"{meta.end_clamped_count} 段結尾略超出切點（{MINOR_END_OVERSHOOT_SEC:g} 秒內），"
+            "已自動截齊"
+        )
+    return "；".join(parts)
+
+
 def export(meta: JobMeta, segments: list[TranscriptSegment], fmt: str, raw: bool = False) -> str:
     if fmt not in {"txt", "md", "srt"} or (raw and fmt != "txt"):
         raise AppError("invalid_export", "不支援的匯出格式。")
@@ -123,10 +171,7 @@ def export(meta: JobMeta, segments: list[TranscriptSegment], fmt: str, raw: bool
         f"參考前文：{'開啟' if meta.request.condition_on_previous_text else '關閉'}\n"
     )
     if meta.segmentation == "rolling":
-        info += (
-            f"分段辨識：rolling，區塊約 {meta.block_sec:g} 秒，切點 {len(meta.boundaries_sec)} 個；"
-            "切點附近請回聽確認\n"
-        )
+        info += rolling_summary(meta) + "\n"
     checks = {
         "sha256": "已以指紋核對來源",
         "size_duration": "僅核對大小與時長，未以指紋驗證",

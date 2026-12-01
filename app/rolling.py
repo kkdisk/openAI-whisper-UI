@@ -1,7 +1,7 @@
-"""分段（rolling）辨識的串流解碼與切點選擇；R1 實驗用，尚未接入正式流程。
+"""分段（rolling）辨識的串流解碼、切點選擇與每塊辨識規則。
 
-正式路徑仍為 app.transcriber.decode_media 整段解碼。本模組的錯誤碼與訊息
-刻意與 decode_media 一致，供 R2 整合時直接替換。
+自 v0.6.0 起為預設辨識路徑（WHISPER_SEGMENTATION=whole 可退回整段）。
+本模組的錯誤碼與訊息刻意與 app.transcriber.decode_media 一致。
 """
 
 from collections.abc import Callable, Iterator
@@ -212,7 +212,7 @@ def with_last(iterable):
     yield current, True
 
 
-# --- 每塊辨識的規則（計畫書 3.4）；純函式，R2 整合時沿用 --------------------
+# --- 每塊辨識的規則（計畫書 3.4）；純函式 ----------------------------------
 
 # faster-whisper get_prompt 只保留前文最後 max_length // 2 - 1 = 223 個 token。
 PROMPT_TOKEN_LIMIT = 223
@@ -242,6 +242,18 @@ def adjust_timestamps(
         if start > next_offset_sec:
             start, adjusted = next_offset_sec, True
     return start, end, adjusted
+
+
+# 塊尾最後一段的結尾略超出切點，多為模型時間戳誤差；截齊即可，不列為需回聽的異常。
+# 實錄 R04（Breeze）的 4 筆調整皆屬此類，超出 0.02～0.53 秒。
+MINOR_END_OVERSHOOT_SEC = 1.0
+
+
+def is_minor_end_clamp(start_rel: float, end_rel: float, block_length: float, last: bool) -> bool:
+    """起點在塊內、只有結尾越過切點且不超過門檻時，視為正常截齊。"""
+    if last or not (np.isfinite(start_rel) and np.isfinite(end_rel)):
+        return False
+    return 0 <= start_rel < block_length < end_rel <= block_length + MINOR_END_OVERSHOOT_SEC
 
 
 def context_prompt(
