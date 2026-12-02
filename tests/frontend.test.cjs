@@ -241,7 +241,7 @@ test("clearing is blocked while a new job creation request is pending",async()=>
 });
 
 test("late cancellation response cannot restore a cleared job",async()=>{
-  const {evaluate}=setup();seedCompleted(evaluate,"transcribing");
+  const {evaluate,context}=setup();seedCompleted(evaluate,"transcribing");context.confirm=()=>true;
   evaluate(`api=()=>new Promise(resolve=>{globalThis.finishCancel=resolve;});var cancelling=$("cancel").onclick();showMeta({...saved,status:'completed'});`);
   assert.equal(evaluate("clearWorkspace()"),true);
   evaluate("finishCancel({...saved,status:'cancelling'})");await evaluate("cancelling");
@@ -499,8 +499,8 @@ test("remaining time after a continuation uses only this run's progress",()=>{
   const {evaluate,elements}=setup();
   evaluate(`showMeta({job_id:"A",status:"transcribing",execution_state:"running",request:{title:"A"},duration_sec:8000,last_position_sec:2200,active_elapsed_sec:600,elapsed_sec:600,warnings:[],continuations:[{from_sec:2000}]});`);
   // 本次 600 秒處理 200 秒 → 剩 5800 秒需 17400 秒
-  assert.match(elements.get("timing").textContent,/剩餘 04:50:00/);
-  assert.match(elements.get("timing").textContent,/本次續跑耗時/);
+  assert.match(elements.get("timing").textContent,/剩餘 約 04:50:00/);
+  assert.match(elements.get("timingDetail").textContent,/本次續跑耗時/);
 });
 
 test("duration limit text follows the server setting",()=>{
@@ -597,4 +597,63 @@ test("cpu-slow model warns unless the GPU is explicitly chosen",()=>{
   assert.match(warn("breeze-asr-25","auto"),/找不到可用 GPU/);
   assert.equal(warn("breeze-asr-25","cuda"),"");
   assert.equal(warn("small","cpu"),"");
+});
+
+test("cancelling asks for confirmation and sends nothing when declined",async()=>{
+  const {evaluate,context}=setup();seedCompleted(evaluate,"transcribing");
+  let asked=0;context.confirm=()=>{asked++;return false;};
+  evaluate(`var cancelCalls=0;api=async()=>{cancelCalls++;return saved;};`);
+  await evaluate(`$("cancel").onclick()`);
+  assert.equal(asked,1);assert.equal(evaluate("cancelCalls"),0);
+});
+
+test("status shows percent, device details move to chips and the details panel",()=>{
+  const {evaluate,elements}=setup();
+  evaluate(`showMeta({job_id:"A",status:"transcribing",execution_state:"running",request:{title:"A",device:"auto"},actual_device:"cpu",compute_type:"int8_float32",fallback_reason:"cuda_unavailable",duration_sec:200,last_position_sec:122,elapsed_sec:30,warnings:[]});`);
+  assert.equal(elements.get("status").textContent,"轉錄中 · 61%");
+  assert.match(elements.get("runInfo").textContent,/回退原因：cuda_unavailable/);
+  assert.deepEqual(elements.get("runChips").children.map(c=>c.className),["chip","chip warn"]);
+  assert.equal(elements.get("pauseHint").textContent,"");
+  assert.match(elements.get("pauseResume").title,/等待目前推論完成/);
+});
+
+test("partial results demote the MD download and say where they stop",()=>{
+  const {evaluate,elements,exports}=setup();
+  evaluate(`modelsReady=true;showMeta({job_id:"A",status:"transcribing",request:{title:"A"},duration_sec:200,last_position_sec:65,elapsed_sec:5,warnings:[]});`);
+  assert.equal(exports[0].className,"secondary");
+  assert.match(elements.get("exportNote").textContent,/只到 00:01:05/);
+  assert.equal(elements.get("start").disabled,true);
+  assert.equal(elements.get("formFields").disabled,true);
+  assert.equal(elements.get("startLabel").textContent,"轉錄進行中…");
+  evaluate(`showMeta({...selected,status:"completed"});`);
+  assert.equal(exports[0].className,"");
+  assert.equal(elements.get("formFields").disabled,false);
+  assert.match(elements.get("message").textContent,/轉錄完成/);
+});
+
+test("warnings become a short notice with jump targets and marked segments",async()=>{
+  const {evaluate,elements}=setup();await seedEditor(evaluate,"transcribing");
+  evaluate(`append({segment_id:2,start_sec:5,end_sec:5,text:"x",outside_audio:true});append({segment_id:3,start_sec:9,end_sec:12,text:"y"});`);
+  evaluate(`showMeta({...meta,warnings:["timestamp_adjusted@2:5-6","timestamp_adjusted@3:9-12","boundary_forced@10"]});`);
+  assert.equal(elements.get("notice").hidden,false);
+  assert.match(elements.get("noticeTitle").textContent,/1 處疑似模型生成，已排除・1 處時間已調整・1 處連續說話中強制切塊/);
+  assert.deepEqual(elements.get("noticeChips").children.map(c=>c.textContent),["00:00:05","00:00:09","00:00:10"]);
+  assert.match(evaluate("editor.sourceNodes.get(2).className"),/needs-review/);
+  assert.match(elements.get("noticeText").textContent,/有 2 段時間超出區塊/);
+  assert.equal(elements.get("message").textContent,"");
+  evaluate(`showMeta({...meta,warnings:[]});`);
+  assert.equal(elements.get("notice").hidden,true);
+  assert.doesNotMatch(evaluate("editor.sourceNodes.get(2).className"),/needs-review/);
+});
+
+test("restore appears only after a sentence differs from the original",async()=>{
+  const {evaluate,elements}=setup();await seedEditor(evaluate);
+  const box=elements.get("transcript").children[0].children[1];
+  const [input,tools]=box.children,restore=tools.children[1];
+  assert.equal(restore.hidden,true);
+  input.value="changed";input.oninput();
+  assert.equal(restore.hidden,false);assert.match(box.className,/edited/);
+  restore.onclick();
+  assert.equal(restore.hidden,true);assert.doesNotMatch(box.className,/edited/);
+  evaluate("clearTimeout(editor.timer)");
 });

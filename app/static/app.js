@@ -15,6 +15,11 @@ let workspaceCleared = false;
 try { workspaceCleared = sessionStorage.getItem(workspaceStorageKey) === "1"; } catch { /* 僅保留本次頁面的狀態。 */ }
 const emptyMark = $("transcript").querySelector?.(".empty-mark")?.cloneNode(true);
 function message(text="") { $("message").textContent = text; }
+const baseTitle = "會議逐字稿 · 本機離線";
+const defaultExportNote = "MD 已附 AI 整理指示 · 結果不會自動送至外部 AI · 重要術語與決議請回查";
+// 測試環境的假節點沒有 classList，統一以 className 字串切換。
+function setClass(node,name,on){ if(!node)return; const list=String(node.className||"").split(/\s+/).filter(c=>c&&c!==name); if(on)list.push(name); node.className=list.join(" "); }
+function chip(text,kind=""){ const node=document.createElement("span");node.className=`chip${kind?" "+kind:""}`;node.textContent=text;return node; }
 function time(seconds) { if(!Number.isFinite(seconds)||seconds<0)return "未知"; const n=Math.round(seconds);return [Math.floor(n/3600),Math.floor(n/60)%60,n%60].map(x=>String(x).padStart(2,"0")).join(":"); }
 async function api(path, options={}) {
   const response = await fetch(path,{...options,headers:{"X-CSRF-Token":csrf,...options.headers}});
@@ -26,18 +31,31 @@ function canContinue(){ return !!selected&&continuable.has(selected.status)&&sel
 function runStart(meta){ return !terminal.has(meta.status)&&meta.continuations?.length?meta.continuations[meta.continuations.length-1].from_sec:0; }
 function canClearWorkspace(){ return !!selected&&terminal.has(selected.status)&&!active&&!submitting&&!xhr&&!editor?.dirty.size&&!editor?.saving&&!editor?.inserting; }
 function updateButtons(){
-  $("start").disabled=!!active||submitting||!modelsReady;
+  const busy=!!active||submitting||!!xhr;
+  $("start").disabled=busy||!modelsReady;
+  $("startLabel").textContent=busy?"轉錄進行中…":modelsReady?"開始轉錄":"尚無可用模型";
+  $("formFields").disabled=busy;$("file").disabled=busy;
+  setClass($("setupPanel"),"busy",busy);
   $("cancel").disabled=!selected||selected.job_id!==active||selected.status==="cancelling";
   const state=selected?.execution_state||"running";
   const pending=state==="pause_requested"||state==="resume_requested";
   $("pauseResume").disabled=controlPending||!selected||selected.job_id!==active||selected.status!=="transcribing"||pending;
   $("pauseResume").textContent=state==="paused"?"繼續轉錄":state==="pause_requested"?"等待暫停…":state==="resume_requested"?"等待繼續…":"暫停轉錄";
-  $("pauseHint").textContent=!selected?"":selected.status==="transcribing"?state==="paused"?"模型與音訊仍占用記憶體，可繼續校稿。關閉服務後無法接續。":pending?(selected.control_wait_sec>=15?"仍在等待工作程序確認；可取消轉錄，已保存文字不受影響。":"正在等待工作程序確認，已產生的片段會先保存。"):"暫停會等待目前推論完成；不會立即中止原生運算。":continuable.has(selected.status)&&selected.segment_count?"可從已保存位置續跑：需重新選擇同一個原始檔，接縫附近請回聽確認。":"模型載入與解碼期間無法暫停。";
+  // 一般轉錄中不常駐說明，改放在按鈕提示；只有需要使用者注意的狀態才顯示。
+  $("pauseResume").title=selected?.status==="transcribing"?"暫停會等待目前推論完成；不會立即中止原生運算。":"模型載入與解碼期間無法暫停。";
+  $("pauseHint").textContent=!selected?"":selected.status==="transcribing"?state==="paused"?"模型與音訊仍占用記憶體，可繼續校稿。關閉服務後無法接續。":pending?(selected.control_wait_sec>=15?"仍在等待工作程序確認；可取消轉錄，已保存文字不受影響。":"正在等待工作程序確認，已產生的片段會先保存。"):"":continuable.has(selected.status)&&selected.segment_count?"可從已保存位置續跑：需重新選擇同一個原始檔，接縫附近請回聽確認。":"";
   $("continueJob").disabled=!canContinue();
   $("continueJob").hidden=!selected||!continuable.has(selected.status)||!selected.segment_count;
   $("clearWorkspace").disabled=!canClearWorkspace();
   const hint=active||submitting||xhr?"有活動任務，請待完成或取消後再清除。":!selected?"請先開啟一份已結束的紀錄。":!terminal.has(selected.status)?"此任務尚未結束，暫時無法清除。":"只清空顯示，歷史結果保留。";
   $("clearWorkspace").title=hint;$("clearWorkspaceHint").textContent=hint;
+  updateExportState();
+}
+// 未完成時下載只是部分結果，主按鈕降級並註明截止位置，避免誤以為是完整稿。
+function updateExportState(){
+  const complete=selected?.status==="completed";
+  document.querySelectorAll("[data-format]").forEach(button=>{if(button.dataset.format==="md")button.className=complete||!selected?"":"secondary";});
+  $("exportNote").textContent=!selected||complete?defaultExportNote:!terminal.has(selected.status)?`轉錄進行中：下載內容只到 ${time(selected.last_position_sec)}，完成後請再下載完整版。`:"此紀錄未完成，匯出內容為部分結果。";
 }
 function rememberWorkspaceCleared(value){
   workspaceCleared=value;
@@ -52,7 +70,8 @@ function resetWorkspace({cleared=false,deleted=false}={}){
   $("progress").value=0;
   $("status").textContent=cleared?"工作區已清除，結果仍保留於本機歷史。":deleted?"結果已刪除。":"選擇檔案，開始第一份會議逐字稿。";
   $("timing").textContent="模型載入與解碼期間不顯示估計百分比。";
-  message();
+  $("runChips").replaceChildren();$("runDetails").hidden=true;document.title=baseTitle;
+  message();renderNotice(null);clearSearch();
   const box=document.createElement("div");box.className="empty";
   if(emptyMark)box.append(emptyMark.cloneNode(true));
   const title=document.createElement("h3");title.textContent=cleared?"工作區已清除":deleted?"結果已刪除":"從一段錄音開始";
@@ -88,11 +107,16 @@ function showMeta(meta){
          (meta.execution_state==="resume_requested"&&selected.execution_state==="running")))return;
     }
   }
+  const finished=selected?.job_id===meta.job_id&&!terminal.has(selected.status)&&meta.status==="completed";
   selected=meta;
   if(!terminal.has(meta.status))active=meta.job_id;else if(active===meta.job_id)active=null;
   $("jobTitle").textContent=meta.request.title||meta.request.source_name;
-  $("status").textContent=(meta.status==="transcribing"&&executionLabels[meta.execution_state])||labels[meta.status]||meta.status;
   const ratio=meta.duration_sec?Math.min(99,100*meta.last_position_sec/meta.duration_sec):null;
+  const label=(meta.status==="transcribing"&&executionLabels[meta.execution_state])||labels[meta.status]||meta.status;
+  const percent=meta.status==="transcribing"&&ratio!==null?Math.floor(ratio):null;
+  $("status").textContent=percent!==null?`${label} · ${percent}%`:label;
+  const name=meta.request.title||meta.request.source_name;
+  document.title=meta.status==="completed"?`✓ ${name} · ${baseTitle}`:percent!==null?`${percent}% ${name} · ${baseTitle}`:baseTitle;
   if(meta.status==="completed")$("progress").value=100;
   else if(meta.status==="transcribing"&&ratio!==null)$("progress").value=ratio;
   else if(terminal.has(meta.status))$("progress").value=ratio||0;
@@ -100,10 +124,15 @@ function showMeta(meta){
   const activeElapsed=meta.active_elapsed_sec??meta.elapsed_sec;
   const running=!meta.execution_state||meta.execution_state==="running";
   const done=meta.last_position_sec-runStart(meta);
-  const eta=meta.status==="transcribing"&&running&&done>=60&&activeElapsed>=10&&meta.duration_sec?time(Math.max(0,activeElapsed*(meta.duration_sec-meta.last_position_sec)/done)):running?"估算中":"暫停估算";
-  $("timing").textContent=`已保存位置 ${time(meta.last_position_sec)} / ${time(meta.duration_sec)} · ${runStart(meta)?"本次續跑":"總"}耗時 ${time(meta.elapsed_sec)} · 活動 ${time(activeElapsed)} · 暫停 ${time(meta.paused_sec??0)} · 剩餘 ${terminal.has(meta.status)?"—":eta}（估計）`;
-  $("status").textContent+=` · 選擇 ${meta.request.device||"cpu"} · 實際 ${meta.actual_device||(meta.request.device&&meta.request.device!=="cpu"?"待確認":"cpu")} / ${meta.compute_type||"int8"}${meta.actual_device_index!=null?" · GPU "+meta.actual_device_index:""}${meta.fallback_reason?" · 已回退 CPU（"+meta.fallback_reason+"）":""}`;
-  if(meta.error)message(meta.error);else if(meta.warnings.length||meta.cut_checks?.length)message(warningSummary(meta.warnings,meta.cut_checks||[]));
+  const eta=meta.status==="transcribing"&&running&&done>=60&&activeElapsed>=10&&meta.duration_sec?`約 ${time(Math.max(0,activeElapsed*(meta.duration_sec-meta.last_position_sec)/done))}`:running?"估算中…":"暫停估算";
+  $("timing").textContent=`已處理 ${time(meta.last_position_sec)} / ${time(meta.duration_sec)}${terminal.has(meta.status)?"":` · 剩餘 ${eta}`}`;
+  $("timingDetail").textContent=`${runStart(meta)?"本次續跑":"總"}耗時 ${time(meta.elapsed_sec)} · 活動 ${time(activeElapsed)} · 暫停 ${time(meta.paused_sec??0)}`;
+  const actual=meta.actual_device||(meta.request.device&&meta.request.device!=="cpu"?"待確認":"cpu");
+  $("runInfo").textContent=`選擇 ${meta.request.device||"cpu"} · 實際 ${actual} / ${meta.compute_type||"int8"}${meta.actual_device_index!=null?" · GPU "+meta.actual_device_index:""}${meta.request.model?" · 模型 "+meta.request.model:""}${meta.fallback_reason?" · 回退原因："+meta.fallback_reason:""}`;
+  $("runChips").replaceChildren(chip(`${actual==="cuda"?"GPU":actual.toUpperCase()} · ${meta.compute_type||"int8"}`),...(meta.fallback_reason?[chip("已回退 CPU，速度較慢","warn")]:[]));
+  $("runDetails").hidden=false;
+  if(meta.error)message(meta.error);else if(finished)message("轉錄完成，可下載整理用 MD。");
+  renderNotice(meta);
   mountCutChecks();
   document.querySelectorAll("[data-format]").forEach(b=>b.disabled=false);
   $("copy").disabled=!editedRows().length;updateButtons();
@@ -130,6 +159,64 @@ function warningSummary(warnings,checks=[]){
   }
   return [...lines,...other].join("\n");
 }
+// 把警示轉成可跳轉的待確認位置；片段尚未載入時先記下 ID，載入後再補標記。
+let review={meta:null,targets:[],ids:new Set(),cursor:-1,timer:null};
+const reviewKinds={excluded:"疑似模型生成，已排除",adjusted:"時間已調整",forced:"連續說話中強制切塊",check:"切點核對不一致"};
+function nearestSegment(sec){ let found=null;for(const row of rows){if(row.start_sec>sec)break;found=row.segment_id;}return found??rows[0]?.segment_id??null; }
+function reviewTargets(warnings,checks){
+  const byId=new Map(rows.map(row=>[row.segment_id,row]));
+  const targets=[];
+  for(const code of warnings){
+    const id=/^timestamp_adjusted@(\d+):/.exec(code),cut=/^boundary_forced@([\d.]+)/.exec(code);
+    if(id){const n=Number(id[1]),row=byId.get(n);targets.push({id:n,sec:row?.start_sec??null,kind:row?.outside_audio?"excluded":"adjusted"});}
+    else if(cut){const sec=Number(cut[1]);targets.push({id:nearestSegment(sec),sec,kind:"forced"});}
+  }
+  for(const check of checks)if(!check.agree)targets.push({id:check.segment_ids?.[check.segment_ids.length-1]??nearestSegment(check.cut_sec),sec:check.cut_sec,kind:"check",check:String(check.cut_sec)});
+  return targets.sort((a,b)=>(a.sec??Infinity)-(b.sec??Infinity));
+}
+function renderNotice(meta){
+  review.meta=meta;review.cursor=-1;
+  for(const id of review.ids)setClass(editor?.sourceNodes.get(id),"needs-review",false);
+  const warnings=meta?.warnings||[],checks=meta?.cut_checks||[];
+  const targets=meta?reviewTargets(warnings,checks):[];
+  review.targets=targets;review.ids=new Set(targets.map(t=>t.id).filter(id=>id!=null));
+  for(const id of review.ids)setClass(editor?.sourceNodes.get(id),"needs-review",true);
+  const other=warnings.filter(code=>!/^(timestamp_adjusted|boundary_forced)@/.test(code)).length;
+  $("notice").hidden=!targets.length&&!other&&!checks.length;
+  $("nextReview").textContent="下一個待確認";
+  if($("notice").hidden)return;
+  const counts={};for(const t of targets)counts[t.kind]=(counts[t.kind]||0)+1;
+  const parts=Object.keys(reviewKinds).filter(kind=>counts[kind]).map(kind=>`${counts[kind]} 處${reviewKinds[kind]}`);
+  if(other)parts.push(`其他提醒 ${other} 則`);
+  setClass($("notice"),"ok",!targets.length&&!other);
+  $("noticeTitle").textContent=parts.length?`需回聽確認：${parts.join("・")}`:`切點自動核對：${checks.length} 個全部一致`;
+  $("nextReview").hidden=!targets.length;
+  const chips=targets.slice(0,12).map(target=>{
+    const button=document.createElement("button");button.type="button";button.className="secondary time-chip";
+    button.textContent=target.sec!=null?time(target.sec):`第 ${target.id} 段`;button.title=reviewKinds[target.kind];
+    button.onclick=()=>jumpToTarget(target);return button;
+  });
+  if(targets.length>12)chips.push(chip(`另 ${targets.length-12} 處`));
+  $("noticeChips").replaceChildren(...chips);
+  $("noticeText").textContent=warningSummary(warnings,checks);
+}
+function refreshNoticeSoon(){ clearTimeout(review.timer);review.timer=setTimeout(()=>{if(review.meta&&review.meta===selected)renderNotice(review.meta);},150); }
+function flash(node){
+  if(!node)return;
+  node.scrollIntoView?.({block:"center",behavior:"smooth"});
+  setClass(node,"flash",true);setTimeout(()=>setClass(node,"flash",false),1600);
+}
+function jumpToTarget(target){
+  const node=(target.check&&editor?.checkEls?.get(target.check))||editor?.sourceNodes.get(target.id);
+  if(node){flash(node);node.querySelector?.("textarea")?.focus({preventScroll:true});}
+  else message("該段尚未載入或已不在目前逐字稿。");
+}
+function nextReview(){
+  if(!review.targets.length)return;
+  review.cursor=(review.cursor+1)%review.targets.length;
+  jumpToTarget(review.targets[review.cursor]);
+  $("nextReview").textContent=`下一個待確認（${review.cursor+1}/${review.targets.length}）`;
+}
 function append(row){
   if(row.segment_id<=lastId)return;
   pendingRows.set(row.segment_id,row);
@@ -137,7 +224,10 @@ function append(row){
     const next=pendingRows.get(lastId+1);pendingRows.delete(lastId+1);appendNext(next);
   }
 }
+function nearBottom(){ const box=$("transcript");return !(box.scrollHeight-box.scrollTop-box.clientHeight>80); }
+function updateJumpLatest(){ $("jumpLatest").hidden=!active||!rows.length||nearBottom(); }
 function appendNext(row){
+  const follow=!!active&&nearBottom()&&!$("transcript").contains?.(document.activeElement);
   if(!rows.length&&!editor?.ready)$("transcript").replaceChildren();
   rows.push(row);lastId=row.segment_id;
   const node=document.createElement("div");node.className="segment";
@@ -146,6 +236,10 @@ function appendNext(row){
   if(!editor?.ready)text.textContent=row.text;
   node.append(stamp,text);$("transcript").append(node);$("copy").disabled=false;
   if(editor?.ready){editor.sourceNodes.set(row.segment_id,node);mountInserted(row.segment_id);mountCutChecks();}
+  if(review.ids.has(row.segment_id))setClass(node,"needs-review",true);
+  if(review.meta&&review.targets.some(t=>t.sec==null))refreshNoticeSoon();
+  if(follow){const box=$("transcript");box.scrollTop=box.scrollHeight;}
+  updateJumpLatest();
 }
 function showSaveStatus(){
   $("saveStatus").textContent=!editor?"":editor.error?editor.error:editor.saving?"儲存中…":editor.dirty.size?"等待儲存…":editor.ready?"修訂已儲存於本機":"載入修訂中…";
@@ -184,17 +278,31 @@ function editControls(original,inserted=null){
   const input=document.createElement("textarea");input.rows=2;input.maxLength=12000;
   input.setAttribute?.("aria-label",inserted?"新增語句":"修訂語句");
   let value=editor.map.get(key)||{key,anchor:0,text:original.text,deleted:!!original?.outside_audio&&!inserted,start_sec:null,end_sec:null};
-  input.value=value.text;input.disabled=value.deleted;
+  input.value=value.text;input.disabled=value.deleted;input.rows=1;
+  const fit=()=>{if(input.style&&input.scrollHeight){input.style.height="auto";input.style.height=`${input.scrollHeight}px`;}};
+  requestFrame(fit);
   const tools=document.createElement("div");tools.className="edit-tools";
   const remove=document.createElement("button");remove.type="button";remove.className="secondary";
   remove.textContent=value.deleted?"復原刪除":"刪除語句";
-  function change(patch){value={...value,...patch};queueRevision(value);}
-  input.oninput=()=>change({text:input.value});
+  let restore=null;
+  // 只有與原文不同時才顯示「還原原文」，並標記已修訂。
+  function markEdited(){
+    if(inserted)return;
+    const edited=value.text!==original.text||value.deleted!==!!original.outside_audio;
+    setClass(box,"edited",edited);if(restore)restore.hidden=!edited;
+  }
+  function change(patch){value={...value,...patch};queueRevision(value);markEdited();}
+  input.oninput=()=>{change({text:input.value});fit();};
+  input.onkeydown=event=>{
+    if(event.altKey&&(event.key==="ArrowUp"||event.key==="ArrowDown")){event.preventDefault();moveFocus(box,event.key==="ArrowUp"?-1:1);}
+    else if(event.ctrlKey&&event.key==="Enter"&&!inserted){event.preventDefault();insertSentence(original.segment_id);}
+    else if(event.key==="Escape")input.blur();
+  };
   remove.onclick=()=>{change({deleted:!value.deleted});input.disabled=value.deleted;remove.textContent=value.deleted?"復原刪除":"刪除語句";};
   tools.append(remove);
   if(!inserted&&original.outside_audio){const note=document.createElement("span");note.className="hint outside-note";note.textContent="此段起點超出分段音訊，可能是模型自行生成，已自動排除；回聽確認後可復原。";tools.append(note);}
   if(!inserted){
-    const restore=document.createElement("button");restore.type="button";restore.className="secondary";restore.textContent="還原原文";
+    restore=document.createElement("button");restore.type="button";restore.className="secondary";restore.textContent="還原原文";
     restore.onclick=()=>{input.value=original.text;input.disabled=false;remove.textContent="刪除語句";change({text:original.text,deleted:false});};
     tools.append(restore);
     for(const [label,anchor] of [["前方新增",original.segment_id-1],["後方新增",original.segment_id]]){
@@ -208,7 +316,14 @@ function editControls(original,inserted=null){
       field.oninput=()=>change({start_sec:fields.start_sec.value===""?null:Number(fields.start_sec.value),end_sec:fields.end_sec.value===""?null:Number(fields.end_sec.value)});
     }
   }
+  markEdited();
   box.append(input,tools);return box;
+}
+function requestFrame(fn){ if(typeof requestAnimationFrame==="function")requestAnimationFrame(fn); }
+function moveFocus(box,step){
+  const fields=[...($("transcript").querySelectorAll?.("textarea")||[])];
+  const next=fields[fields.indexOf(box.querySelector?.("textarea"))+step];
+  if(next){next.focus();next.scrollIntoView?.({block:"nearest"});}
 }
 function mountInserted(anchor){
   if(!editor?.ready)return;
@@ -246,6 +361,7 @@ function mountCutChecks(){
     if(!editor.sourceNodes.has(last))continue;
     editor.checkNodes.add(key);
     const next=editor.sourceNodes.get(last+1),note=cutCheckNode(check);
+    editor.checkEls.set(key,note);
     if(next)$("transcript").insertBefore(note,next);else $("transcript").append(note);
   }
 }
@@ -309,10 +425,10 @@ async function selectJob(id){
   rememberWorkspaceCleared(false);
   const ticket=++generation;
   if(stream)stream.close();
-  rows=[];lastId=0;pendingRows.clear();selected=null;editor=null;showSaveStatus();updateButtons();$("copy").disabled=true;document.querySelectorAll("[data-format]").forEach(b=>b.disabled=true);message();$("transcript").replaceChildren();
+  rows=[];lastId=0;pendingRows.clear();selected=null;editor=null;renderNotice(null);showSaveStatus();updateButtons();$("copy").disabled=true;document.querySelectorAll("[data-format]").forEach(b=>b.disabled=true);message();$("transcript").replaceChildren();
   try{
     const meta=await api(`/api/jobs/${id}`);if(ticket!==generation)return;showMeta(meta);
-    editor={job:id,ready:false,version:0,map:new Map(),dirty:new Map(),mounted:new Set(),sourceNodes:new Map(),checkNodes:new Set(),saving:null,error:""};showSaveStatus();
+    editor={job:id,ready:false,version:0,map:new Map(),dirty:new Map(),mounted:new Set(),sourceNodes:new Map(),checkNodes:new Set(),checkEls:new Map(),saving:null,error:""};showSaveStatus();
     const revision=await api(`/api/jobs/${id}/revisions`);if(ticket!==generation)return;
     editor.version=revision.version||0;editor.map=new Map((revision.rows||[]).map(row=>[row.key,row]));editor.ready=true;
     mountInserted(0);showSaveStatus();
@@ -323,6 +439,8 @@ async function selectJob(id){
       if(ticket!==generation)return;
       page.forEach(append);if(page.length<200)break;
     }
+    if(ticket===generation&&selected)renderNotice(selected);
+    if(ticket===generation)runSearch();
   }catch(error){if(ticket===generation)message(error.message);}
 }
 function connect(id,ticket){
@@ -411,6 +529,7 @@ $("pauseResume").onclick=async()=>{
 };
 $("cancel").onclick=async()=>{
   if(!selected)return;
+  if(!confirm("取消這次轉錄？\n已轉出的文字會保留，之後可從已保存位置續跑。"))return;
   const id=selected.job_id,ticket=generation;
   try{
     const promise=api(`/api/jobs/${id}/cancel`,{method:"POST"});
@@ -439,6 +558,7 @@ $("copy").onclick=async()=>{
 
 document.querySelectorAll("[data-format]").forEach(button=>button.onclick=async()=>{
   if(!selected)return;
+  if($("exportMenu").open)$("exportMenu").open=false;
   const ticket=generation;
   if(button.dataset.variant!=="raw"){
     if(editor?.inserting||(editor&&!editor.ready))return;
@@ -456,11 +576,39 @@ document.querySelectorAll("[data-format]").forEach(button=>button.onclick=async(
   }catch(error){if(ticket===generation)message(error.message);}
 });
 $("retrySave").onclick=()=>flushEdits();
+$("nextReview").onclick=nextReview;
+// 逐字稿搜尋：比對可見文字或編輯中的內容，以整列高亮，Enter／↓ 下一筆。
+let search={matches:[],index:-1};
+function segmentText(node){ const field=node.querySelector?.("textarea");return (field?field.value:node.textContent)||""; }
+function runSearch(){
+  for(const node of search.matches){setClass(node,"match",false);setClass(node,"current-match",false);}
+  const query=String($("search").value||"").trim().toLowerCase();
+  const nodes=[...($("transcript").querySelectorAll?.(".segment")||[])];
+  search={matches:query?nodes.filter(node=>segmentText(node).toLowerCase().includes(query)):[],index:-1};
+  for(const node of search.matches)setClass(node,"match",true);
+  $("searchCount").textContent=query?(search.matches.length?`${search.matches.length} 筆`:"沒有符合"):"";
+  $("searchPrev").disabled=$("searchNext").disabled=!search.matches.length;
+}
+function stepSearch(step){
+  if(!search.matches.length)return;
+  setClass(search.matches[search.index],"current-match",false);
+  search.index=(search.index+step+search.matches.length)%search.matches.length;
+  const node=search.matches[search.index];setClass(node,"current-match",true);
+  node.scrollIntoView?.({block:"center"});
+  $("searchCount").textContent=`${search.index+1} / ${search.matches.length} 筆`;
+}
+function clearSearch(){ $("search").value="";runSearch(); }
+let searchTimer=null;
+$("search").oninput=()=>{clearTimeout(searchTimer);searchTimer=setTimeout(runSearch,150);};
+$("search").onkeydown=event=>{if(event.key==="Enter"){event.preventDefault();if(!search.matches.length)runSearch();stepSearch(event.shiftKey?-1:1);}else if(event.key==="Escape")clearSearch();};
+$("searchNext").onclick=()=>stepSearch(1);$("searchPrev").onclick=()=>stepSearch(-1);
+$("transcript").onscroll=updateJumpLatest;
+$("jumpLatest").onclick=()=>{const box=$("transcript");box.scrollTo?.({top:box.scrollHeight,behavior:"smooth"});};
 $("addFirst").onclick=()=>insertSentence(0);
 if(typeof window!=="undefined")window.addEventListener("beforeunload",event=>{if(editor?.dirty.size||editor?.saving||editor?.inserting){event.preventDefault();event.returnValue="";}});
 $("refresh").onclick=()=>history().catch(e=>message(e.message));$("more").onclick=()=>history(true).catch(e=>message(e.message));
-$("file").onchange=()=>{const file=$("file").files[0];if(file)$("fileInfo").textContent=`${file.name} · ${(file.size/1024**2).toFixed(1)} MiB`;};
-const zone=$("dropzone");zone.ondragover=e=>{e.preventDefault();zone.classList.add("over");};zone.ondragleave=()=>zone.classList.remove("over");zone.ondrop=e=>{e.preventDefault();zone.classList.remove("over");if(e.dataTransfer.files.length!==1){message("請一次選擇一個檔案。");return;}$("file").files=e.dataTransfer.files;$("file").onchange();};
+$("file").onchange=()=>{const file=$("file").files[0];if(file){$("fileInfo").textContent=`${file.name} · ${(file.size/1024**2).toFixed(1)} MiB`;setClass($("dropzone"),"has-file",true);}};
+const zone=$("dropzone");zone.ondragover=e=>{e.preventDefault();zone.classList.add("over");};zone.ondragleave=()=>zone.classList.remove("over");zone.ondrop=e=>{e.preventDefault();if($("file").disabled)return;zone.classList.remove("over");if(e.dataTransfer.files.length!==1){message("請一次選擇一個檔案。");return;}$("file").files=e.dataTransfer.files;$("file").onchange();};
 let cpuSlowModels=new Set();
 function updateModelWarning(){
   const model=$("model").value,device=$("device").value||"auto";
