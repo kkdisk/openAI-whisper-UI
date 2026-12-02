@@ -30,17 +30,87 @@ def upload(manager, job_id):
 def test_exclusive_expire_and_history(tmp_path):
     manager = make(tmp_path)
     a = manager.create(request())
-    with pytest.raises(AppError, match="活動任務"):
-        manager.create(request())
+    waiting = manager.create(request())
+    assert manager.active == a.job_id and manager.waiting == [waiting.job_id]
     manager.deadlines[a.job_id] = 0
     manager.expire()
     assert manager.get(a.job_id).status == Status.FAILED
+    assert manager.active is None, "尚未上傳完成的排隊任務不先占用槽位"
+    manager.cancel(waiting.job_id)
     b = manager.create(request())
+    assert manager.active == b.job_id
     manager.cancel(b.job_id)
     restored = make(tmp_path)
-    assert len(restored.metas) == 2
+    assert len(restored.metas) == 3
     restored.delete(a.job_id)
     assert b.job_id in restored.metas
+
+
+def test_queue_starts_jobs_in_order_after_each_ends(tmp_path):
+    manager = make(tmp_path, blocked_transcribe)
+    try:
+        a, b, c = (manager.create(request()) for _ in range(3))
+        upload(manager, a.job_id)
+        upload(manager, c.job_id)
+        upload(manager, b.job_id)
+        assert manager.get(c.job_id).status == Status.QUEUED
+        # 送出順序優先：b 先建立，即使較晚傳完也排在 c 前面。
+        assert manager.queue_ids() == [b.job_id, c.job_id]
+        assert manager.get(b.job_id).queue_position == 1
+        assert manager.get(c.job_id).queue_position == 2
+        manager.cancel(a.job_id)
+        wait_terminal(manager, a.job_id)
+        assert manager.active == b.job_id and manager.get(c.job_id).queue_position == 1
+        assert manager.get(b.job_id).queue_position is None
+        manager.cancel(b.job_id)
+        wait_terminal(manager, b.job_id)
+        assert manager.active == c.job_id and manager.queue_ids() == []
+        manager.cancel(c.job_id)
+        assert wait_terminal(manager, c.job_id).status == Status.CANCELLED
+        assert manager.active is None
+    finally:
+        manager.close()
+
+
+def test_queue_limit_and_cancelling_a_queued_job(tmp_path):
+    manager = JobManager(
+        Settings(root=tmp_path, disk_reserve_bytes=0, max_queue=1), fake_transcribe, False
+    )
+    a = manager.create(request())
+    b = manager.create(request())
+    with pytest.raises(AppError) as info:
+        manager.create(request())
+    assert info.value.code == "queue_full"
+    upload(manager, b.job_id)
+    assert manager.get(b.job_id).status == Status.QUEUED
+    manager.cancel(b.job_id)
+    assert manager.get(b.job_id).status == Status.CANCELLED
+    assert not (manager.directory(b.job_id) / "media.upload").exists()
+    assert manager.waiting == [] and manager.active == a.job_id
+    manager.create(request())
+
+
+def test_restart_interrupts_queued_jobs(tmp_path):
+    manager = make(tmp_path)
+    manager.create(request())
+    queued = manager.create(request())
+    upload(manager, queued.job_id)
+    assert manager.get(queued.job_id).status == Status.QUEUED
+    restored = make(tmp_path).get(queued.job_id)
+    assert restored.status == Status.INTERRUPTED and "排隊" in restored.error
+    assert restored.queue_position is None
+
+
+def test_close_does_not_start_queued_jobs(tmp_path):
+    manager = make(tmp_path, blocked_transcribe)
+    a = manager.create(request())
+    b = manager.create(request())
+    upload(manager, a.job_id)
+    upload(manager, b.job_id)
+    manager.close()
+    assert manager.get(b.job_id).status == Status.CANCELLED
+    assert wait_terminal(manager, a.job_id).status == Status.CANCELLED
+    assert manager.active is None and not manager.runtime
 
 
 def test_upload_cancel_keeps_slot_until_closed(tmp_path):

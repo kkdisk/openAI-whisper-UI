@@ -144,7 +144,6 @@ def test_fingerprint_mismatch_fails_but_keeps_draft(tmp_path):
 @pytest.mark.parametrize(
     ("setup", "body", "code"),
     [
-        ("busy", {}, "busy"),
         ("completed", {}, "not_continuable"),
         ("empty", {}, "not_continuable"),
         ("at_end", {}, "not_continuable"),
@@ -160,14 +159,21 @@ def test_continue_rejections(tmp_path, setup, body, code):
             meta.status = Status.COMPLETED
         if setup == "at_end":
             meta.duration_sec = 2.2
-    if setup == "busy":
-        manager.create(JobRequest(source_name="b.mp4", expected_bytes=3))
     before = manager.get(job_id)
     with pytest.raises(AppError) as info:
         manager.continue_job(job_id, ContinueRequest(**{"expected_bytes": 3, **body}))
     assert info.value.code == code
     after = manager.get(job_id)
     assert after.status == before.status and after.continuations == []
+
+
+def test_continue_waits_behind_another_job(tmp_path):
+    manager = make(tmp_path)
+    job_id = partial_job(manager, saved=2)
+    other = manager.create(JobRequest(source_name="b.mp4", expected_bytes=3))
+    meta = manager.continue_job(job_id, ContinueRequest(expected_bytes=3))
+    assert meta.status == Status.UPLOADING and len(meta.continuations) == 1
+    assert manager.active == other.job_id and manager.waiting == [job_id]
 
 
 def test_gpu_fallback_before_new_segment_keeps_resume(tmp_path):
@@ -231,7 +237,7 @@ def test_api_continue_flow(client, tmp_path):
     assert c.post(url, json={"expected_bytes": 3, "model": "huge"}).status_code == 422
     response = c.post(url, json={"expected_bytes": 3, "cpu_threads": 8})
     assert response.status_code == 201 and response.json()["status"] == "uploading"
-    assert c.post(url, json={"expected_bytes": 3}).json()["code"] == "busy"
+    assert c.post(url, json={"expected_bytes": 3}).json()["code"] == "not_continuable"
     # 同大小但內容不同 → 指紋不符，任務失敗但保留原稿
     response = put(c, job_id, b"xyz")
     assert response.status_code == 409 and response.json()["code"] == "source_mismatch"

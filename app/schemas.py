@@ -15,6 +15,8 @@ def now_iso() -> str:
 
 class Status(str, Enum):
     UPLOADING = "uploading"
+    # 已上傳完成，等待前一個任務結束後自動開始。
+    QUEUED = "queued"
     VALIDATING = "validating"
     LOADING_MODEL = "loading_model"
     DECODING = "decoding"
@@ -53,6 +55,8 @@ class JobRequest(BaseModel):
     condition_on_previous_text: bool = True
     cpu_threads: Literal[4, 6, 8] = 4
     traditional: bool = True
+    # 家用區網時顯示「誰送出的」；只是暱稱，不作為權限依據。
+    submitted_by: str = Field(default="", max_length=40)
 
 
 class ContinueRequest(BaseModel):
@@ -65,6 +69,7 @@ class ContinueRequest(BaseModel):
     compute_type: Literal["auto", "int8_float16", "float16"] | None = None
     device_index: int | None = Field(default=None, ge=0, le=31, strict=True)
     cpu_threads: Literal[4, 6, 8] | None = None
+    submitted_by: str | None = Field(default=None, max_length=40)
 
 
 class Continuation(BaseModel):
@@ -166,6 +171,8 @@ class JobMeta(BaseModel):
     end_clamped_count: int = 0
     cut_checks: list[CutCheck] = Field(default_factory=list)
     detected_language: str | None = None
+    # 排隊中的順位（1 起算）；只在排隊時有值，由管理器即時填入。
+    queue_position: int | None = None
 
 
 class AppError(Exception):

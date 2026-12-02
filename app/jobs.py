@@ -42,7 +42,10 @@ class JobManager:
         self.target = target
         self.check_model = check_model
         self.lock = threading.RLock()
+        # 占用轉錄槽位的任務；其餘已建立未結束的任務依送出順序排在 waiting。
         self.active: str | None = None
+        self.waiting: list[str] = []
+        self.closing = False
         self.runtime = {}
         self.started = {}
         self.controls = {}
@@ -78,6 +81,7 @@ class JobManager:
         result = meta.model_copy(deep=True)
         now = time.monotonic()
         job_id = meta.job_id
+        result.queue_position = self.queue_position(job_id)
         if job_id in self.started:
             result.elapsed_sec = now - self.started[job_id]
         if job_id in self.paused_started:
@@ -87,6 +91,48 @@ class JobManager:
             now - self.control_requested[job_id] if job_id in self.control_requested else 0
         )
         return result
+
+    def queue_ids(self):
+        return [j for j in self.waiting if self.metas[j].status == Status.QUEUED]
+
+    def queue_position(self, job_id):
+        queued = self.queue_ids()
+        return queued.index(job_id) + 1 if job_id in queued else None
+
+    def reserve_slot(self, job_id):
+        """槽位空著就占用；否則排隊。呼叫者持有 lock。"""
+        if self.active is None:
+            self.active = job_id
+        else:
+            self.waiting.append(job_id)
+
+    def check_capacity(self, expected_bytes):
+        if self.active is not None and len(self.waiting) >= self.settings.max_queue:
+            raise AppError(
+                "queue_full", f"排隊已滿（{self.settings.max_queue} 個），請稍後再送出。", 409
+            )
+        # 其他尚未傳完的檔案也會用到磁碟，一併預留。
+        pending = sum(
+            m.request.expected_bytes - m.uploaded_bytes
+            for m in self.metas.values()
+            if m.status == Status.UPLOADING
+        )
+        free = shutil.disk_usage(self.settings.jobs_dir).free
+        if free < expected_bytes + pending + self.settings.disk_reserve_bytes:
+            raise AppError("disk_full", "磁碟空間不足。", 507)
+
+    def promote(self):
+        """槽位釋放後，依序啟動第一個已上傳完成的排隊任務。呼叫者持有 lock。"""
+        if self.active is not None or self.closing:
+            return
+        for job_id in self.queue_ids()[:1]:
+            self.waiting.remove(job_id)
+            self.active = job_id
+            request, resume = self.run_args.get(job_id, (self.metas[job_id].request, None))
+            try:
+                self.launch(job_id, request, resume)
+            except AppError:
+                pass  # launch 已將該任務標為失敗，並由 finish 接著啟動下一個
 
     def end_pause(self, job_id):
         start = self.paused_started.pop(job_id, None)
@@ -133,6 +179,8 @@ class JobManager:
             # 已完成任務的片段數則必須與最後保存的快照一致。
             if meta.status == Status.COMPLETED and len(rows) != meta.segment_count:
                 warnings.append("已保存片段數與完成紀錄不符，結果可能遺失，請核對內容。")
+            if meta.status == Status.QUEUED:
+                meta.error = "服務重新啟動時此任務仍在排隊，請重新送出。"
             if meta.status not in TERMINAL:
                 meta.status = Status.INTERRUPTED
             meta.execution_state = ExecutionState.RUNNING
@@ -184,17 +232,13 @@ class JobManager:
 
     def create(self, request: JobRequest):
         with self.lock:
-            if self.active:
-                raise AppError("busy", "已有活動任務，請完成或取消後再試。", 409)
             if request.expected_bytes > self.settings.max_upload_bytes:
                 raise AppError("size_limit", "檔案超過上傳上限。", 413)
             if Path(request.source_name).suffix.lower() not in {".mp4", ".mp3", ".wav", ".m4a"}:
                 raise AppError("unsupported_file", "請選擇 MP4、MP3、WAV 或 M4A。")
             if self.check_model:
                 model_path(self.settings, request.model)
-            free = shutil.disk_usage(self.settings.jobs_dir).free
-            if free < request.expected_bytes + self.settings.disk_reserve_bytes:
-                raise AppError("disk_full", "磁碟空間不足。", 507)
+            self.check_capacity(request.expected_bytes)
             meta = JobMeta(
                 job_id=uuid4().hex,
                 request=request,
@@ -204,7 +248,7 @@ class JobManager:
             self.save(meta)
             self.metas[meta.job_id] = meta
             self.segments[meta.job_id] = []
-            self.active = meta.job_id
+            self.reserve_slot(meta.job_id)
             self.deadlines[meta.job_id] = time.monotonic() + self.settings.upload_wait_sec
             return meta.model_copy(deep=True)
 
@@ -214,8 +258,6 @@ class JobManager:
             meta = self.metas.get(job_id)
             if meta is None:
                 self.get(job_id)
-            if self.active:
-                raise AppError("busy", "已有活動任務，請完成或取消後再試。", 409)
             if meta.status not in CONTINUABLE:
                 raise AppError("not_continuable", "只有已取消、中斷或失敗的任務可以續跑。", 409)
             rows = self.segments[job_id]
@@ -229,9 +271,7 @@ class JobManager:
             request = meta.request.model_copy(update=overrides)
             if self.check_model:
                 model_path(self.settings, request.model)
-            free = shutil.disk_usage(self.settings.jobs_dir).free
-            if free < request.expected_bytes + self.settings.disk_reserve_bytes:
-                raise AppError("disk_full", "磁碟空間不足。", 507)
+            self.check_capacity(request.expected_bytes)
             previous = meta.model_copy(deep=True)
             record = Continuation(
                 from_sec=meta.last_position_sec,
@@ -266,7 +306,7 @@ class JobManager:
                 "expected_duration_sec": meta.duration_sec,
             }
             self.run_args[job_id] = (request, resume)
-            self.active = job_id
+            self.reserve_slot(job_id)
             self.deadlines[job_id] = time.monotonic() + self.settings.upload_wait_sec
             return self.get(job_id)
 
@@ -329,15 +369,26 @@ class JobManager:
                 try:
                     (self.directory(job_id) / "media.upload").unlink(missing_ok=True)
                 finally:
-                    if self.active == job_id:
-                        self.active = None
+                    if job_id in self.waiting:
+                        self.waiting.remove(job_id)
                     self.deadlines.pop(job_id, None)
                     self.run_args.pop(job_id, None)
+                    if self.active == job_id:
+                        self.active = None
+                        self.promote()
 
     def start(self, job_id):
         with self.lock:
-            if self.metas[job_id].status != Status.UPLOADING:
+            meta = self.metas[job_id]
+            if meta.status != Status.UPLOADING:
                 self.finish(job_id, Status.CANCELLED)
+                return
+            if self.active is None and not self.closing:
+                self.waiting.remove(job_id)
+                self.active = job_id
+            if self.active != job_id:
+                meta.status = Status.QUEUED
+                self.save(meta)
                 return
             request, resume = self.run_args.get(job_id, (self.metas[job_id].request, None))
             self.launch(job_id, request, resume)
@@ -635,6 +686,11 @@ class JobManager:
 
     def close(self):
         try:
+            with self.lock:
+                # 先取消排隊中的任務，避免目前任務結束時又啟動下一個。
+                self.closing = True
+                for job_id in list(self.waiting):
+                    self.cancel(job_id)
             if self.active:
                 self.cancel(self.active)
         finally:

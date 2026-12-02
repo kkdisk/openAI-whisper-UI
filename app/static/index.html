@@ -36,10 +36,11 @@
           <small id="fileInfo" aria-live="polite">尚未選擇檔案</small>
         </label>
         <p class="file-support">MP4、MP3、WAV、M4A<br>最大 4 GiB／<span id="durationLimit">180 分鐘</span> · 第一條音軌</p>
-        <p class="busy-note">轉錄進行中，設定已鎖定。完成或取消後可開始新任務。</p>
+        <p class="busy-note">正在送出檔案，上傳完成前請勿關閉此頁。</p>
         <fieldset id="formFields" class="form-fields">
         <fieldset class="form-section">
           <legend><span class="step-number">01</span>會議資訊</legend>
+          <label id="nicknameField" hidden>你的稱呼<span class="optional">家人會看到</span><input id="nickname" maxlength="40" placeholder="例如：媽媽" autocomplete="nickname"></label>
           <label>會議名稱<input id="title" maxlength="300" placeholder="預設使用檔案名稱"></label>
           <label>會議日期<span class="optional">選填</span><input id="date" type="date"></label>
           <label>已知與會者<span class="optional">選填</span><input id="participants" maxlength="2000" placeholder="不會自動辨識發言者"></label>
@@ -60,6 +61,7 @@
         </fieldset>
         </div>
         <button id="start" class="start-button" type="submit" disabled><svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" aria-hidden="true"><path d="m9 5 10 7-10 7V5Z"/></svg><span id="startLabel">開始轉錄</span></button>
+        <p id="queueHint" class="hint queue-hint" role="status" hidden></p>
       </form>
       <p class="hint setup-note">轉錄期間可關閉頁面，服務會繼續工作。停止整個服務請回啟動視窗按 Ctrl+C。</p>
     </section>

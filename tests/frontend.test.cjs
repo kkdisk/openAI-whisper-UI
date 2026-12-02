@@ -38,12 +38,13 @@ test("viewing history still releases the completed background slot without repla
     selectJob("B");
   `);
   assert.equal(evaluate("closed"),true);
-  assert.equal(elements.get("start").disabled,true);
+  assert.equal(elements.get("start").disabled,false);
+  assert.equal(elements.get("startLabel").textContent,"加入排隊");
   await evaluate(`
     api=async()=>({active_id:null,items:[],total:0});
     refreshActive();
   `);
-  assert.equal(elements.get("start").disabled,false);
+  assert.equal(elements.get("startLabel").textContent,"開始轉錄");
   assert.equal(evaluate("selected.job_id"),"B");
   assert.equal(elements.get("jobTitle").textContent,"History B");
 });
@@ -150,7 +151,9 @@ test("empty, active, uploading and submission states cannot be cleared",()=>{
     assert.equal(evaluate("selected.status"),status);
   }
   evaluate("active=null");seedCompleted(evaluate);
-  for(const condition of ["active='other'","submitting=true","xhr={}"]){
+  evaluate("active='other';updateButtons()");
+  assert.equal(elements.get("clearWorkspace").disabled,false,"其他任務執行中仍可清除");
+  for(const condition of ["submitting=true","xhr={}"]){
     evaluate(`active=null;submitting=false;xhr=null;${condition};updateButtons()`);
     assert.equal(elements.get("clearWorkspace").disabled,true);
     assert.equal(evaluate("clearWorkspace()"),false);
@@ -461,7 +464,9 @@ test("continue is offered only for unfinished terminal jobs with saved segments"
   assert.equal(elements.get("continueJob").disabled,true);
   show({status:"interrupted"});
   evaluate(`active="B";updateButtons();`);
-  assert.equal(elements.get("continueJob").disabled,true);
+  assert.equal(elements.get("continueJob").disabled,false,"其他任務執行中可續跑並排隊");
+  evaluate(`xhr={};updateButtons();`);
+  assert.equal(elements.get("continueJob").disabled,true,"本頁上傳中不可再送出");
 });
 
 test("continue checks size, posts current settings and uploads to the same job",async()=>{
@@ -622,12 +627,16 @@ test("partial results demote the MD download and say where they stop",()=>{
   evaluate(`modelsReady=true;showMeta({job_id:"A",status:"transcribing",request:{title:"A"},duration_sec:200,last_position_sec:65,elapsed_sec:5,warnings:[]});`);
   assert.equal(exports[0].className,"secondary");
   assert.match(elements.get("exportNote").textContent,/只到 00:01:05/);
-  assert.equal(elements.get("start").disabled,true);
-  assert.equal(elements.get("formFields").disabled,true);
-  assert.equal(elements.get("startLabel").textContent,"轉錄進行中…");
-  evaluate(`showMeta({...selected,status:"completed"});`);
-  assert.equal(exports[0].className,"");
+  assert.equal(elements.get("start").disabled,false);
   assert.equal(elements.get("formFields").disabled,false);
+  assert.equal(elements.get("startLabel").textContent,"加入排隊");
+  evaluate(`xhr={};updateButtons();`);
+  assert.equal(elements.get("start").disabled,true,"本頁上傳中鎖定");
+  assert.equal(elements.get("formFields").disabled,true);
+  assert.equal(elements.get("startLabel").textContent,"上傳中…");
+  evaluate(`xhr=null;showMeta({...selected,status:"completed"});`);
+  assert.equal(exports[0].className,"");
+  assert.equal(elements.get("startLabel").textContent,"開始轉錄");
   assert.match(elements.get("message").textContent,/轉錄完成/);
 });
 
@@ -686,4 +695,60 @@ test("logout appears only for devices that signed in over the home network",asyn
       init();`);
     assert.equal(elements.get("logoutForm").hidden,!can_logout);
   }
+});
+
+test("a queued job shows its position and that it will start by itself",()=>{
+  const {evaluate,elements,exports}=setup();
+  evaluate(`modelsReady=true;showMeta({job_id:"Q",status:"queued",queue_position:2,request:{title:"Q",submitted_by:"媽媽"},duration_sec:null,last_position_sec:0,elapsed_sec:0,warnings:[]});`);
+  assert.equal(elements.get("status").textContent,"排隊中 · 第 2 位");
+  assert.equal(elements.get("progress").value,0);
+  assert.match(elements.get("timing").textContent,/自動開始/);
+  assert.equal(elements.get("cancel").disabled,false,"排隊中可取消");
+  assert.equal(elements.get("pauseResume").disabled,true);
+  assert.deepEqual(elements.get("runChips").children.map(c=>c.textContent),["送出：媽媽"],"排隊中不顯示裝置");
+  assert(exports.every(button=>button.disabled),"排隊中沒有內容可下載");
+  assert.match(elements.get("exportNote").textContent,/排隊中/);
+});
+
+test("the start area says who is transcribing, how long is left and how many wait",async()=>{
+  const {evaluate,elements}=setup();
+  await evaluate(`modelsReady=true;
+    api=async()=>({active_id:"R",queue:["Q1","Q2"],items:[],total:0,running:{job_id:"R",status:"transcribing",execution_state:"running",request:{source_name:"dad.mp4",submitted_by:"爸爸"},duration_sec:3600,last_position_sec:600,active_elapsed_sec:300,elapsed_sec:300}});
+    refreshActive();`);
+  const hint=elements.get("queueHint");
+  assert.equal(hint.hidden,false);
+  assert.match(hint.textContent,/爸爸的「dad\.mp4」，約剩 25 分鐘；另有 2 個排隊中/);
+  assert.equal(elements.get("startLabel").textContent,"加入排隊");
+  await evaluate(`api=async()=>({active_id:null,queue:[],items:[],total:0,running:null});refreshActive();`);
+  assert.equal(hint.hidden,true);
+  assert.equal(elements.get("startLabel").textContent,"開始轉錄");
+});
+
+test("nickname is asked only on the home network and sent with the job",async()=>{
+  for(const shared of [true,false]){
+    const {evaluate,elements,context}=setup();
+    const saved=new Map([["local-transcript.nickname","小明"]]);
+    context.localStorage={getItem:k=>saved.get(k)??null,setItem:(k,v)=>saved.set(k,v)};
+    await evaluate(`api=async path=>path==="/api/session"?{csrf:"x",shared:${shared},max_duration_sec:3600}:
+      path==="/api/models"?[{name:"small",ready:true}]:path==="/api/jobs/latest"?null:{items:[],total:0,active_id:null};
+      init();`);
+    assert.equal(elements.get("nicknameField").hidden,!shared);
+    evaluate(`$("file").files=[{name:"a.wav",size:3}];var posted;
+      api=async(path,options)=>{if(options?.method==="POST"){posted=JSON.parse(options.body);throw new Error("stop");}return {items:[],total:0,active_id:null};};`);
+    await elements.get("form").onsubmit({preventDefault(){}});
+    assert.equal(evaluate("posted.submitted_by"),shared?"小明":"");
+  }
+});
+
+test("reopening the page prefers the job this browser submitted",async()=>{
+  const {evaluate,context}=setup();
+  context.localStorage={getItem:k=>k==="local-transcript.last-job"?"MINE":null,setItem(){}};
+  await evaluate(`var asked=[];selectJob=async id=>{asked.push(id);};
+    api=async path=>{asked.push(path);return path==="/api/jobs/latest"?{job_id:"OTHER"}:{job_id:"MINE"};};
+    restoreWorkspace();`);
+  assert.equal(evaluate("asked.join()"),"/api/jobs/MINE,MINE");
+  await evaluate(`asked=[];api=async path=>{asked.push(path);if(path==="/api/jobs/MINE")throw new Error("gone");return {job_id:"OTHER"};};restoreWorkspace();`);
+  assert.equal(evaluate("asked.join()"),"/api/jobs/MINE,/api/jobs/latest,OTHER");
+  await evaluate(`asked=[];shared=true;restoreWorkspace();`);
+  assert.equal(evaluate("asked.join()"),"/api/jobs/MINE","區網模式不自動打開別人的任務");
 });

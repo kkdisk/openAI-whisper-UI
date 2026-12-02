@@ -280,6 +280,7 @@ def create_app(settings: Settings | None = None, manager: JobManager | None = No
     async def bootstrap(request: Request):
         return {
             "can_logout": bool(getattr(request.state, "remote_login", False)),
+            "shared": settings.lan,
             "csrf": csrf,
             "max_upload_bytes": settings.max_upload_bytes,
             "max_duration_sec": settings.effective_max_duration_sec,
@@ -393,6 +394,8 @@ def create_app(settings: Settings | None = None, manager: JobManager | None = No
                 "items": [manager.get(m.job_id) for m in rows[offset : offset + limit]],
                 "total": len(rows),
                 "active_id": manager.active,
+                "queue": manager.queue_ids(),
+                "running": manager.get(manager.active) if manager.active else None,
             }
 
     @app.get("/api/jobs/latest")

@@ -205,7 +205,12 @@ def test_creation_busy_and_size(client):
     c, _ = client
     assert new(c, expected_bytes=11).status_code == 413
     assert new(c).status_code == 201
-    assert new(c).status_code == 409
+    second = new(c)
+    assert second.status_code == 201, "已有任務時改為排隊"
+    listing = c.get("/api/jobs").json()
+    assert listing["active_id"] != second.json()["job_id"]
+    assert listing["running"]["job_id"] == listing["active_id"]
+    assert listing["queue"] == [], "尚未傳完的不算排隊順位"
 
 
 @pytest.mark.parametrize("body", [b"ab", b"abcd"])

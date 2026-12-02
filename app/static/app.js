@@ -1,12 +1,19 @@
 "use strict";
 const $ = id => document.getElementById(id);
 const terminal = new Set(["completed", "cancelled", "failed", "interrupted"]);
-const labels = {uploading:"上傳中",validating:"檢查媒體",loading_model:"載入模型",decoding:"解碼音軌",transcribing:"轉錄中",cancelling:"取消中",completed:"已完成",cancelled:"已取消（部分結果）",failed:"失敗（部分結果）",interrupted:"已中斷（部分結果）"};
+const labels = {uploading:"上傳中",queued:"排隊中",validating:"檢查媒體",loading_model:"載入模型",decoding:"解碼音軌",transcribing:"轉錄中",cancelling:"取消中",completed:"已完成",cancelled:"已取消（部分結果）",failed:"失敗（部分結果）",interrupted:"已中斷（部分結果）"};
 let csrf = "", selected = null, active = null, stream = null, xhr = null;
 let pendingRows = new Map();
 let rows = [], lastId = 0, generation = 0, modelsReady = false, historyOffset = 0;
 let activePollPending = false;
 let submitting = false;
+// 伺服器端的排隊狀態：等待中的任務 ID 與目前執行中的任務（供「誰在用、還要多久」提示）。
+let queueIds = [], runningJob = null, shared = false;
+const nicknameKey = "local-transcript.nickname", lastJobKey = "local-transcript.last-job";
+function stored(key,value){ try{ if(value===undefined)return localStorage.getItem(key)||""; localStorage.setItem(key,value); }catch{ /* 儲存受阻時不記住。 */ } return ""; }
+function nickname(){ return shared?String($("nickname").value||"").trim().slice(0,40):""; }
+function live(meta=selected){ return !!meta&&!terminal.has(meta.status); }
+function serverBusy(){ return !!active||queueIds.length>0||live(); }
 let controlPending = false;
 const executionLabels={pause_requested:"等待目前推論完成後暫停",paused:"已暫停轉錄",resume_requested:"繼續轉錄中…"};
 let editor = null;
@@ -29,19 +36,20 @@ async function api(path, options={}) {
   return response.status===204?null:response.json();
 }
 const continuable = new Set(["cancelled", "failed", "interrupted"]);
-function canContinue(){ return !!selected&&continuable.has(selected.status)&&selected.segment_count>0&&!active&&!submitting&&!xhr&&!editor?.inserting&&!(selected.duration_sec&&selected.last_position_sec>=selected.duration_sec-0.5); }
+function canContinue(){ return !!selected&&continuable.has(selected.status)&&selected.segment_count>0&&!submitting&&!xhr&&!editor?.inserting&&!(selected.duration_sec&&selected.last_position_sec>=selected.duration_sec-0.5); }
 function runStart(meta){ return !terminal.has(meta.status)&&meta.continuations?.length?meta.continuations[meta.continuations.length-1].from_sec:0; }
-function canClearWorkspace(){ return !!selected&&terminal.has(selected.status)&&!active&&!submitting&&!xhr&&!editor?.dirty.size&&!editor?.saving&&!editor?.inserting; }
+function canClearWorkspace(){ return !!selected&&terminal.has(selected.status)&&!submitting&&!xhr&&!editor?.dirty.size&&!editor?.saving&&!editor?.inserting; }
 function updateButtons(){
-  const busy=!!active||submitting||!!xhr;
-  $("start").disabled=busy||!modelsReady;
-  $("startLabel").textContent=busy?"轉錄進行中…":modelsReady?"開始轉錄":"尚無可用模型";
-  $("formFields").disabled=busy;$("file").disabled=busy;
-  setClass($("setupPanel"),"busy",busy);
-  $("cancel").disabled=!selected||selected.job_id!==active||selected.status==="cancelling";
+  // 只有本頁正在送出或上傳時鎖定；別人的任務執行中仍可送出，會自動排隊。
+  const locked=submitting||!!xhr;
+  $("start").disabled=locked||!modelsReady;
+  $("startLabel").textContent=locked?"上傳中…":!modelsReady?"尚無可用模型":serverBusy()?"加入排隊":"開始轉錄";
+  $("formFields").disabled=locked;$("file").disabled=locked;
+  setClass($("setupPanel"),"busy",locked);
+  $("cancel").disabled=!live()||selected.status==="cancelling";
   const state=selected?.execution_state||"running";
   const pending=state==="pause_requested"||state==="resume_requested";
-  $("pauseResume").disabled=controlPending||!selected||selected.job_id!==active||selected.status!=="transcribing"||pending;
+  $("pauseResume").disabled=controlPending||!selected||selected.status!=="transcribing"||pending;
   $("pauseResume").textContent=state==="paused"?"繼續轉錄":state==="pause_requested"?"等待暫停…":state==="resume_requested"?"等待繼續…":"暫停轉錄";
   // 一般轉錄中不常駐說明，改放在按鈕提示；只有需要使用者注意的狀態才顯示。
   $("pauseResume").title=selected?.status==="transcribing"?"暫停會等待目前推論完成；不會立即中止原生運算。":"模型載入與解碼期間無法暫停。";
@@ -49,15 +57,29 @@ function updateButtons(){
   $("continueJob").disabled=!canContinue();
   $("continueJob").hidden=!selected||!continuable.has(selected.status)||!selected.segment_count;
   $("clearWorkspace").disabled=!canClearWorkspace();
-  const hint=active||submitting||xhr?"有活動任務，請待完成或取消後再清除。":!selected?"請先開啟一份已結束的紀錄。":!terminal.has(selected.status)?"此任務尚未結束，暫時無法清除。":"只清空顯示，歷史結果保留。";
+  const hint=submitting||xhr?"正在送出任務，請待上傳完成後再清除。":!selected?"請先開啟一份已結束的紀錄。":!terminal.has(selected.status)?"此任務尚未結束，暫時無法清除。":"只清空顯示，歷史結果保留。";
   $("clearWorkspace").title=hint;$("clearWorkspaceHint").textContent=hint;
-  updateExportState();
+  updateExportState();updateQueueHint();
+}
+function etaSec(meta){
+  const elapsed=meta.active_elapsed_sec??meta.elapsed_sec,done=meta.last_position_sec-runStart(meta);
+  const running=!meta.execution_state||meta.execution_state==="running";
+  return meta.status==="transcribing"&&running&&done>=60&&elapsed>=10&&meta.duration_sec?Math.max(0,elapsed*(meta.duration_sec-meta.last_position_sec)/done):null;
+}
+function updateQueueHint(){
+  const run=runningJob;
+  if(!run||submitting||xhr){$("queueHint").hidden=true;return;}
+  const who=run.request.submitted_by?`${run.request.submitted_by}的`:"";
+  const left=etaSec(run);
+  const waiting=queueIds.length;
+  $("queueHint").textContent=`目前正在處理${who}「${run.request.title||run.request.source_name}」${left!==null?`，約剩 ${Math.max(1,Math.ceil(left/60))} 分鐘`:""}${waiting?`；另有 ${waiting} 個排隊中`:""}。現在送出會排在後面，輪到時自動開始；上傳完成後即可關閉此頁。`;
+  $("queueHint").hidden=false;
 }
 // 未完成時下載只是部分結果，主按鈕降級並註明截止位置，避免誤以為是完整稿。
 function updateExportState(){
   const complete=selected?.status==="completed";
   document.querySelectorAll("[data-format]").forEach(button=>{if(button.dataset.format==="md")button.className=complete||!selected?"":"secondary";});
-  $("exportNote").textContent=!selected||complete?defaultExportNote:!terminal.has(selected.status)?`轉錄進行中：下載內容只到 ${time(selected.last_position_sec)}，完成後請再下載完整版。`:"此紀錄未完成，匯出內容為部分結果。";
+  $("exportNote").textContent=!selected||complete?defaultExportNote:selected.status==="queued"?"排隊中，開始轉錄後才會有內容。":!terminal.has(selected.status)?`轉錄進行中：下載內容只到 ${time(selected.last_position_sec)}，完成後請再下載完整版。`:"此紀錄未完成，匯出內容為部分結果。";
 }
 function rememberWorkspaceCleared(value){
   workspaceCleared=value;
@@ -93,6 +115,15 @@ function clearWorkspace(){
 async function restoreWorkspace(ticket=generation){
   if(ticket!==generation)return;
   if(workspaceCleared){resetWorkspace({cleared:true});return;}
+  // 優先開啟本瀏覽器最後送出的任務，避免家人打開時看到別人的逐字稿。
+  const own=stored(lastJobKey);
+  if(own){
+    try{const meta=await api(`/api/jobs/${own}`);if(ticket===generation&&!workspaceCleared&&meta){await selectJob(own);return;}}
+    catch{ /* 已刪除時改開最新一份。 */ }
+    if(ticket!==generation||workspaceCleared)return;
+  }
+  // 家用區網時，沒送過任務的瀏覽器從空白開始，不自動打開別人的逐字稿。
+  if(shared)return;
   try{
     const latest=await api("/api/jobs/latest");
     if(ticket===generation&&!workspaceCleared&&latest)await selectJob(latest.job_id);
@@ -111,32 +142,33 @@ function showMeta(meta){
   }
   const finished=selected?.job_id===meta.job_id&&!terminal.has(selected.status)&&meta.status==="completed";
   selected=meta;
-  if(!terminal.has(meta.status))active=meta.job_id;else if(active===meta.job_id)active=null;
+  if(terminal.has(meta.status)&&active===meta.job_id)active=null;
   $("jobTitle").textContent=meta.request.title||meta.request.source_name;
   const ratio=meta.duration_sec?Math.min(99,100*meta.last_position_sec/meta.duration_sec):null;
-  const label=(meta.status==="transcribing"&&executionLabels[meta.execution_state])||labels[meta.status]||meta.status;
+  const label=meta.status==="queued"&&meta.queue_position?`排隊中 · 第 ${meta.queue_position} 位`:(meta.status==="transcribing"&&executionLabels[meta.execution_state])||labels[meta.status]||meta.status;
   const percent=meta.status==="transcribing"&&ratio!==null?Math.floor(ratio):null;
   $("status").textContent=percent!==null?`${label} · ${percent}%`:label;
   const name=meta.request.title||meta.request.source_name;
   document.title=meta.status==="completed"?`✓ ${name} · ${baseTitle}`:percent!==null?`${percent}% ${name} · ${baseTitle}`:baseTitle;
   if(meta.status==="completed")$("progress").value=100;
   else if(meta.status==="transcribing"&&ratio!==null)$("progress").value=ratio;
-  else if(terminal.has(meta.status))$("progress").value=ratio||0;
+  else if(terminal.has(meta.status)||meta.status==="queued")$("progress").value=ratio||0;
   else $("progress").removeAttribute("value");
   const activeElapsed=meta.active_elapsed_sec??meta.elapsed_sec;
   const running=!meta.execution_state||meta.execution_state==="running";
-  const done=meta.last_position_sec-runStart(meta);
-  const eta=meta.status==="transcribing"&&running&&done>=60&&activeElapsed>=10&&meta.duration_sec?`約 ${time(Math.max(0,activeElapsed*(meta.duration_sec-meta.last_position_sec)/done))}`:running?"估算中…":"暫停估算";
-  $("timing").textContent=`已處理 ${time(meta.last_position_sec)} / ${time(meta.duration_sec)}${terminal.has(meta.status)?"":` · 剩餘 ${eta}`}`;
+  const left=etaSec(meta);
+  const eta=left!==null?`約 ${time(left)}`:running?"估算中…":"暫停估算";
+  $("timing").textContent=meta.status==="queued"?"輪到時會自動開始；可以關閉此頁，稍後再回來查看。":`已處理 ${time(meta.last_position_sec)} / ${time(meta.duration_sec)}${terminal.has(meta.status)?"":` · 剩餘 ${eta}`}`;
   $("timingDetail").textContent=`${runStart(meta)?"本次續跑":"總"}耗時 ${time(meta.elapsed_sec)} · 活動 ${time(activeElapsed)} · 暫停 ${time(meta.paused_sec??0)}`;
   const actual=meta.actual_device||(meta.request.device&&meta.request.device!=="cpu"?"待確認":"cpu");
   $("runInfo").textContent=`選擇 ${meta.request.device||"cpu"} · 實際 ${actual} / ${meta.compute_type||"int8"}${meta.actual_device_index!=null?" · GPU "+meta.actual_device_index:""}${meta.request.model?" · 模型 "+meta.request.model:""}${meta.fallback_reason?" · 回退原因："+meta.fallback_reason:""}`;
-  $("runChips").replaceChildren(chip(`${actual==="cuda"?"GPU":actual.toUpperCase()} · ${meta.compute_type||"int8"}`),...(meta.fallback_reason?[chip("已回退 CPU，速度較慢","warn")]:[]));
+  const waiting=meta.status==="queued"||meta.status==="uploading";
+  $("runChips").replaceChildren(...(waiting?[]:[chip(`${actual==="cuda"?"GPU":actual.toUpperCase()} · ${meta.compute_type||"int8"}`)]),...(meta.fallback_reason?[chip("已回退 CPU，速度較慢","warn")]:[]),...(meta.request.submitted_by?[chip(`送出：${meta.request.submitted_by}`)]:[]));
   $("runDetails").hidden=false;
   if(meta.error)message(meta.error);else if(finished)message("轉錄完成，可下載整理用 MD。");
   renderNotice(meta);
   mountCutChecks();
-  document.querySelectorAll("[data-format]").forEach(b=>b.disabled=false);
+  document.querySelectorAll("[data-format]").forEach(b=>b.disabled=meta.status==="queued");
   $("copy").disabled=!editedRows().length;updateButtons();
 }
 function warningSummary(warnings,checks=[]){
@@ -240,9 +272,9 @@ function append(row){
   }
 }
 function nearBottom(){ const box=$("transcript");return !(box.scrollHeight-box.scrollTop-box.clientHeight>80); }
-function updateJumpLatest(){ $("jumpLatest").hidden=!active||!rows.length||nearBottom(); }
+function updateJumpLatest(){ $("jumpLatest").hidden=!live()||!rows.length||nearBottom(); }
 function appendNext(row){
-  const follow=!!active&&nearBottom()&&!$("transcript").contains?.(document.activeElement);
+  const follow=live()&&nearBottom()&&!$("transcript").contains?.(document.activeElement);
   if(!rows.length&&!editor?.ready)$("transcript").replaceChildren();
   rows.push(row);lastId=row.segment_id;
   const node=document.createElement("div");node.className="segment";
@@ -469,40 +501,43 @@ function connect(id,ticket){
 async function history(more=false){
   const offset=more?historyOffset:0;
   const result=await api(`/api/jobs?offset=${offset}&limit=50`);
-  active=result.active_id;updateButtons();
+  setServerState(result);
   if(!more)$("history").replaceChildren();
   for(const meta of result.items){
     const row=document.createElement("div");row.className="historyrow";
     const name=document.createElement("button");name.className="secondary name";
     name.textContent=meta.request.title||meta.request.source_name;
-    const detail=document.createElement("small");detail.textContent=`${new Date(meta.created_at).toLocaleString()} · ${(meta.status==="transcribing"&&executionLabels[meta.execution_state])||labels[meta.status]} · ${time(meta.last_position_sec)}`;
+    const state=meta.status==="queued"&&meta.queue_position?`排隊第 ${meta.queue_position} 位`:(meta.status==="transcribing"&&executionLabels[meta.execution_state])||labels[meta.status];
+    const detail=document.createElement("small");detail.textContent=`${meta.request.submitted_by?meta.request.submitted_by+" · ":""}${new Date(meta.created_at).toLocaleString()} · ${state} · ${time(meta.last_position_sec)}`;
     name.append(detail);name.onclick=()=>selectJob(meta.job_id);row.append(name);
     if(terminal.has(meta.status)){const del=document.createElement("button");del.className="secondary delete";del.textContent="刪除";del.onclick=async()=>{if(!confirm("刪除這份本機結果？原始錄影不受影響。"))return;try{if(selected?.job_id===meta.job_id&&(editor?.inserting||!await flushEdits()))return;await api(`/api/jobs/${meta.job_id}`,{method:"DELETE"});if(selected?.job_id===meta.job_id)resetWorkspace({deleted:true});await history();}catch(e){message(e.message);}};row.append(del);}
     $("history").append(row);
   }
   historyOffset=offset+result.items.length;$("more").hidden=historyOffset>=result.total;
 }
-// 檢視歷史結果會關閉其餘 SSE；活動槽位仍需獨立更新，不改動目前預覽。
+function setServerState(result){ active=result.active_id;queueIds=result.queue||[];runningJob=result.running||null;updateButtons(); }
+function pollKey(){ return `${active}|${queueIds.join()}`; }
+// 檢視歷史結果會關閉其餘 SSE；執行槽位與排隊（可能是其他裝置送出的）仍需獨立更新，不改動目前預覽。
 async function refreshActive(){
-  if(!active||activePollPending)return;
-  const observed=active;activePollPending=true;
+  if(activePollPending)return;
+  const observed=pollKey();activePollPending=true;
   try{
     const result=await api("/api/jobs?limit=1");
-    if(active!==observed)return;
-    active=result.active_id;updateButtons();
-    if(active!==observed)await history();
+    if(pollKey()!==observed)return;
+    setServerState(result);
+    if(pollKey()!==observed)await history();
   }catch{ /* 暫時離線時保留目前狀態，下次輪詢重試。 */ }
   finally{activePollPending=false;}
 }
 $("form").onsubmit=async event=>{
-  event.preventDefault();message();if(active||submitting)return;
+  event.preventDefault();message();if(submitting||xhr)return;
   if(editor?.inserting)return;
   const file=$("file").files[0];if(!file)return;
   submitting=true;updateButtons();
   try{
     if(editor&&!await flushEdits())return;
-    const meta=await api("/api/jobs",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({source_name:file.name,expected_bytes:file.size,title:$("title").value,meeting_date:$("date").value,participants:$("participants").value,terms:$("terms").value,model:$("model").value,device:$("device").value||"auto",compute_type:$("computeType").value||"auto",device_index:Number($("deviceIndex").value||0),language:$("language").value,condition_on_previous_text:$("previousContext").checked,cpu_threads:Number($("threads").value),traditional:$("traditional").checked})});
-    active=meta.job_id;await selectJob(meta.job_id);await history();
+    const meta=await api("/api/jobs",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({source_name:file.name,expected_bytes:file.size,title:$("title").value,meeting_date:$("date").value,participants:$("participants").value,terms:$("terms").value,model:$("model").value,device:$("device").value||"auto",compute_type:$("computeType").value||"auto",device_index:Number($("deviceIndex").value||0),language:$("language").value,condition_on_previous_text:$("previousContext").checked,cpu_threads:Number($("threads").value),traditional:$("traditional").checked,submitted_by:nickname()})});
+    stored(lastJobKey,meta.job_id);await selectJob(meta.job_id);await history();
     await uploadMedia(meta.job_id,file);
   }catch(error){message(error.message);}finally{submitting=false;xhr=null;try{await history();}catch{}updateButtons();}
 };
@@ -525,14 +560,14 @@ $("continueFile").onchange=async()=>{
   submitting=true;updateButtons();
   try{
     if(editor&&!await flushEdits())return;
-    const meta=await api(`/api/jobs/${target.job_id}/continue`,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({expected_bytes:file.size,model,cpu_threads:threads,device:$("device").value||"auto",compute_type:$("computeType").value||"auto",device_index:Number($("deviceIndex").value||0)})});
-    active=meta.job_id;await selectJob(meta.job_id);await history();
+    const meta=await api(`/api/jobs/${target.job_id}/continue`,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({expected_bytes:file.size,model,cpu_threads:threads,device:$("device").value||"auto",compute_type:$("computeType").value||"auto",device_index:Number($("deviceIndex").value||0),...(shared?{submitted_by:nickname()}:{})})});
+    stored(lastJobKey,meta.job_id);await selectJob(meta.job_id);await history();
     await uploadMedia(meta.job_id,file);
   }catch(error){message(error.message);}finally{submitting=false;xhr=null;try{await history();}catch{}updateButtons();}
 };
 $("clearWorkspace").onclick=clearWorkspace;
 $("pauseResume").onclick=async()=>{
-  if(!selected||selected.job_id!==active||selected.status!=="transcribing"||controlPending)return;
+  if(!selected||selected.status!=="transcribing"||controlPending)return;
   const id=selected.job_id,ticket=generation,state=selected.execution_state||"running";
   if(state!=="running"&&state!=="paused")return;
   controlPending=true;updateButtons();
@@ -544,7 +579,9 @@ $("pauseResume").onclick=async()=>{
 };
 $("cancel").onclick=async()=>{
   if(!selected)return;
-  if(!confirm("取消這次轉錄？\n已轉出的文字會保留，之後可從已保存位置續跑。"))return;
+  const owner=selected.request.submitted_by;
+  const others=owner&&owner!==nickname()?`這是 ${owner} 送出的任務。\n`:"";
+  if(!confirm(`${others}${selected.status==="queued"?"取消排隊？檔案會刪除，需要時請重新送出。":"取消這次轉錄？\n已轉出的文字會保留，之後可從已保存位置續跑。"}`))return;
   const id=selected.job_id,ticket=generation;
   try{
     const promise=api(`/api/jobs/${id}/cancel`,{method:"POST"});
@@ -631,12 +668,15 @@ function updateModelWarning(){
     device==="cpu"?`${model} 在 CPU 上會非常慢（可能數倍於錄音長度），建議改用 NVIDIA GPU。`:
     `${model} 若找不到可用 GPU 而以 CPU 執行，會非常慢（可能數倍於錄音長度）。`;
 }
+$("nickname").onchange=()=>stored(nicknameKey,String($("nickname").value||"").trim());
 $("model").onchange=updateModelWarning;$("device").onchange=updateModelWarning;
 function durationText(seconds){ return seconds%3600===0?`${seconds/3600} 小時`:`${Math.round(seconds/60)} 分鐘`; }
 async function init(){
   const ticket=generation;
   const config=await api("/api/session");csrf=config.csrf;
   $("logoutForm").hidden=!config.can_logout;
+  shared=!!config.shared;$("nicknameField").hidden=!shared;
+  if(shared)$("nickname").value=stored(nicknameKey);
   $("durationLimit").textContent=durationText(config.max_duration_sec);
   const models=await api("/api/models");$("model").replaceChildren();
   cpuSlowModels=new Set(models.filter(m=>m.cpu_slow).map(m=>m.name));

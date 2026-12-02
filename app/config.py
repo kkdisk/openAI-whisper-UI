@@ -40,6 +40,8 @@ class Settings:
     max_duration_sec: int = 180 * 60
     max_json_bytes: int = 64 * 1024
     upload_wait_sec: float = 60
+    # 執行中任務之外，最多可排隊（含上傳中）的任務數。
+    max_queue: int = 5
     upload_idle_sec: float = 60
     upload_total_sec: float = 3600
     cancel_grace_sec: float = 2
