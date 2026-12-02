@@ -2,7 +2,7 @@
 
 Windows 本機 Web UI，使用 faster-whisper CPU INT8 或 NVIDIA GPU 辨識中文及英文專有名詞。主要輸出帶時間戳 TXT 與附 AI 整理指示的 Markdown，另可下載 SRT。音檔及文字不會由本工具上傳外部服務。
 
-目前版本：**v0.11.0**。各版變更見 [CHANGELOG.md](CHANGELOG.md)。
+目前版本：**v0.11.1**。各版變更見 [CHANGELOG.md](CHANGELOG.md)。
 
 - [快速開始](#快速開始)
 - [使用方式](#使用方式)
@@ -95,9 +95,9 @@ uv sync --locked --group dev
 
 轉錄期間即可直接修改已出現的語句，停止輸入約 0.6 秒後自動儲存；請確認「修訂已儲存於本機」。
 
-- 滑過語句會顯示前方／後方新增與刪除／復原，改過的句子另有「還原原文」；工作區也可在開頭新增。相同位置的多個新增句依建立順序排列。
+- 滑過語句會顯示前方／後方新增與刪除／復原，改過的句子另有「還原原文」；無滑鼠懸停的觸控裝置會在點進語句編輯或遇到已刪除語句時展開單句操作列，工作區也可在開頭新增。相同位置的多個新增句依建立順序排列。
 - 新辨識結果會持續追加，完成時保留正在編輯的欄位。重新整理或從歷史開啟會還原已儲存修訂，取消或失敗後也可繼續校稿。
-- 快捷鍵：搜尋框 Enter 下一筆、Shift+Enter 上一筆；編輯時 Alt+↑／↓ 換句、Ctrl+Enter 在後方新增、Esc 離開編輯。
+- 快捷鍵（可點工具列「鍵盤操作 ⓘ」檢視）：搜尋框 Enter 下一筆、Shift+Enter 上一筆、Esc 清除；編輯時 Alt+↑／↓ 換句、Ctrl+Enter 在後方新增、Esc 離開編輯。中文輸入法組字期間按 Enter／Esc 不會誤觸這些指令。
 - 刪除的句子仍顯示為停用欄位，方便復原，但不會出現在修訂匯出中。
 - 新增句子的開始／結束秒數可以留空，TXT／MD 會標示「時間未設定」；匯出 SRT 前必須填齊，且結束大於開始。新增時間由使用者核對，不會自動對齊音訊；既有辨識時間戳不因文字修改而改變。
 
@@ -123,6 +123,7 @@ uv sync --locked --group dev
 - 同分頁重新整理會保持空白，選取歷史或建立新任務後恢復預覽。若瀏覽器封鎖分頁儲存，本次清除仍有效，但重新整理可能恢復預覽。
 - 開新分頁時，優先開啟這個瀏覽器最後送出的任務，否則開最近的任務（區網模式下則從空白開始）。
 - **顯示模式**（右上角）：跟隨系統／淺色／深色，預設跟隨系統並即時回應系統外觀變更。手動選擇會記在目前瀏覽器；不影響轉錄或匯出內容。
+- 介面字級與操作元件支援系統文字縮放、減少動態效果與 Windows 高對比模式；瀏覽器分頁切到背景時會暫停排隊與執行狀態輪詢，切回前景時自動更新。
 
 ## 家人或其他裝置連線（家用區網）
 
@@ -136,7 +137,8 @@ uv sync --locked --group dev
 
 **登入**
 
-- 其他裝置第一次開啟會看到登入頁，輸入家用密碼後 30 天內不需再輸入，右上角可登出。這台電腦本身（`127.0.0.1`）不需密碼。
+- 其他裝置第一次開啟會看到登入頁，可切換顯示／隱藏密碼，輸入家用密碼後 30 天內不需再輸入，右上角可登出。這台電腦本身（`127.0.0.1`）不需密碼。
+- 家用區網經由 HTTP 連線時，瀏覽器無法使用 `navigator.clipboard`，點擊複製逐字稿或核對版本會改用本機備援方式複製純文字。
 - 同一來源連續輸錯 5 次會暫停 60 秒。改密碼（重新執行 `setup_lan.py`）後，所有裝置須重新登入。
 - 密碼只以雜湊值保存在 `data/lan.json`（不進 Git）。`--status` 顯示目前狀態，`--disable` 關閉區網、回到只限本機。
 
@@ -321,6 +323,8 @@ uv run --no-sync pytest
 uv run --no-sync ruff check .
 uv run --no-sync ruff format --check .
 node --check app/static/app.js
+node --check app/static/theme.js
+node --check app/static/login.js
 
 # Windows 程序驗證
 uv run --no-sync pytest -m windows
@@ -330,7 +334,7 @@ $env:WHISPER_TEST_AUDIO = 'D:\path\sample.wav'
 uv run --no-sync pytest --real-model
 ```
 
-一般測試封鎖外部連線，允許 Windows asyncio 所需的 loopback socket。真實模型測試以 PyAV 產生 MP4／AAC，再清空 PATH 執行辨識。沒有素材／模型會標記 skip，不能算通過真實辨識驗收。使用者語音與測試輸出放在忽略的 `temp/`，不提交錄音內容。
+一般測試封鎖外部連線，允許 Windows asyncio 所需的 loopback socket。前端採完全離線、無建置工具與無外部 CDN 的原生 HTML／CSS／JS 漸進增強實作。真實模型測試以 PyAV 產生 MP4／AAC，再清空 PATH 執行辨識。沒有素材／模型會標記 skip，不能算通過真實辨識驗收。使用者語音與測試輸出放在忽略的 `temp/`，不提交錄音內容。
 
 目前驗證結果、未完成項目及執行證據見 [tasks/validation.md](tasks/validation.md)；任務追蹤見 [tasks/todo.md](tasks/todo.md)。
 

@@ -113,19 +113,26 @@ class LocalAccess:
             )
             return await response(scope, receive, send)
 
+        cache_control = b"no-cache" if path.startswith("/static/") else b"no-store"
+
         async def safe_send(message):
             if message["type"] == "http.response.start":
                 message["headers"].extend(
                     [
-                        (b"cache-control", b"no-store"),
+                        (b"cache-control", cache_control),
                         (b"x-content-type-options", b"nosniff"),
+                        (b"x-frame-options", b"DENY"),
+                        (b"cross-origin-opener-policy", b"same-origin"),
+                        (b"cross-origin-resource-policy", b"same-origin"),
+                        (b"permissions-policy", b"camera=(), microphone=(), geolocation=()"),
                         # no-referrer 會讓瀏覽器把同站表單的 Origin 送成 null，
                         # 登入／登出因此被來源檢查擋下；same-origin 對其他網站仍不送來源。
                         (b"referrer-policy", b"same-origin"),
                         (
                             b"content-security-policy",
                             b"default-src 'self'; frame-ancestors 'none'; "
-                            b"object-src 'none'; base-uri 'none'",
+                            b"object-src 'none'; base-uri 'none'; form-action 'self'; "
+                            b"require-trusted-types-for 'script'",
                         ),
                     ]
                 )
@@ -148,8 +155,10 @@ def login_page(message: str = "") -> str:
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>登入 · 會議逐字稿</title>
   <meta name="color-scheme" content="light dark">
+  <meta name="text-scale" content="scale">
   <script src="/static/theme.js"></script>
   <link rel="stylesheet" href="/static/style.css">
+  <script src="/static/login.js" defer></script>
 </head>
 <body>
   <main class="login-main">
@@ -159,8 +168,13 @@ def login_page(message: str = "") -> str:
         d="M4 10v4m4-8v12m4-15v18m4-15v12m4-8v4"/></svg></span>
       <h1>會議逐字稿</h1>
       <p class="hint">這台電腦的逐字稿服務需要家用密碼。密碼請向家中的管理者索取。</p>
-      <label>家用密碼<input name="password" type="password"
-        autocomplete="current-password" required autofocus></label>
+      <label for="password">家用密碼</label>
+      <div class="password-field">
+        <input id="password" name="password" type="password"
+          autocomplete="current-password" required autofocus>
+        <button id="togglePassword" type="button" class="secondary password-toggle"
+          aria-pressed="false" aria-label="顯示密碼">顯示</button>
+      </div>
       {error}
       <button type="submit" class="start-button">登入</button>
       <p class="hint">登入後 {TOKEN_DAYS} 天內不需再輸入。</p>

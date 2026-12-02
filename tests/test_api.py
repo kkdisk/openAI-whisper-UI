@@ -400,3 +400,23 @@ def test_mixed_language_settings_persist_and_export(client):
     assert request.language == "mixed" and request.condition_on_previous_text is False
     exported = c.get(f"/api/jobs/{job_id}/export?format=md").text
     assert "語言：mixed" in exported and "參考前文：關閉" in exported
+
+
+def test_security_headers_and_static_cache_policy(client):
+    c, _ = client
+    page = c.get("/")
+    assert page.headers["cache-control"] == "no-store"
+    assert page.headers["x-frame-options"] == "DENY"
+    assert page.headers["cross-origin-opener-policy"] == "same-origin"
+    assert page.headers["cross-origin-resource-policy"] == "same-origin"
+    assert page.headers["permissions-policy"] == "camera=(), microphone=(), geolocation=()"
+    csp = page.headers["content-security-policy"]
+    assert "form-action 'self'" in csp
+    assert "require-trusted-types-for 'script'" in csp
+
+    api_res = c.get("/api/session")
+    assert api_res.headers["cache-control"] == "no-store"
+
+    static_res = c.get("/static/style.css")
+    assert static_res.status_code == 200
+    assert static_res.headers["cache-control"] == "no-cache"

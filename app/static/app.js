@@ -21,7 +21,58 @@ const workspaceStorageKey = "local-transcript.workspace-cleared";
 let workspaceCleared = false;
 try { workspaceCleared = sessionStorage.getItem(workspaceStorageKey) === "1"; } catch { /* 僅保留本次頁面的狀態。 */ }
 const emptyMark = $("transcript").querySelector?.(".empty-mark")?.cloneNode(true);
-function message(text="") { $("message").textContent = text; }
+// 錯誤與警告用 role="alert" 的 #message；成功等一般回饋用 role="status" 的 #info，互相清除。
+let lastInfo = "";
+function message(text="") { $("message").textContent = text; if (text) { $("info").textContent = ""; lastInfo = ""; } }
+function inform(text="") {
+  let out = text;
+  if (out) {
+    $("message").textContent = "";
+    if (out === lastInfo) out += "\u00A0";
+  }
+  lastInfo = out;
+  $("info").textContent = out;
+}
+// 中文輸入法選字時按的 Enter／Esc 屬於組字，不能當成指令。
+function composing(event){ return event.isComposing||event.keyCode===229; }
+const nativeFit = typeof CSS!=="undefined"&&!!CSS.supports?.("field-sizing","content");
+function scrollBehavior(){ return typeof window!=="undefined"&&typeof window.matchMedia==="function"&&window.matchMedia("(prefers-reduced-motion: reduce)").matches?"auto":"smooth"; }
+function yieldToMain(){
+  if(typeof window!=="undefined"&&window.scheduler&&typeof window.scheduler.yield==="function")return window.scheduler.yield();
+  return new Promise(resolve=>setTimeout(resolve,0));
+}
+let confirmQueue = Promise.resolve(true);
+function confirmAction({title="確認操作", body, confirmText="確認", cancelText="取消", danger=false}){
+  const dialog=$("confirmDialog");
+  if(!dialog||typeof dialog.showModal!=="function"){
+    return Promise.resolve(typeof confirm==="function"?confirm(body):false);
+  }
+  const run=()=>new Promise(resolve=>{
+    $("confirmTitle").textContent=title;
+    $("confirmBody").textContent=body;
+    $("confirmOk").textContent=confirmText;
+    $("confirmCancel").textContent=cancelText;
+    setClass($("confirmOk"),"danger",danger);
+    dialog.returnValue="";
+    dialog.addEventListener("close",()=>{const ok=dialog.returnValue==="confirm";dialog.returnValue="";resolve(ok);},{once:true});
+    dialog.showModal();
+  });
+  const next=confirmQueue.then(run,run);
+  confirmQueue=next.catch(()=>{});
+  return next;
+}
+// 家用區網走 HTTP 時不是安全環境，navigator.clipboard 不可用；改用暫存欄位複製純文字。
+async function copyText(text){
+  try{ await navigator.clipboard.writeText(text); return true; }catch{ /* 改用下方備援。 */ }
+  try{
+    const field=document.createElement("textarea");field.value=text;field.readOnly=true;
+    if(field.style)Object.assign(field.style,{position:"fixed",opacity:"0"});
+    const focused=document.activeElement;
+    document.body.append(field);field.select();
+    const ok=document.execCommand("copy");field.remove();focused?.focus?.({preventScroll:true});
+    return ok;
+  }catch{ return false; }
+}
 const baseTitle = "會議逐字稿 · 本機離線";
 const defaultExportNote = "MD 已附 AI 整理指示 · 結果不會自動送至外部 AI · 重要術語與決議請回查";
 // 測試環境的假節點沒有 classList，統一以 className 字串切換。
@@ -95,7 +146,7 @@ function resetWorkspace({cleared=false,deleted=false}={}){
   $("status").textContent=cleared?"工作區已清除，結果仍保留於本機歷史。":deleted?"結果已刪除。":"選擇檔案，開始第一份會議逐字稿。";
   $("timing").textContent="模型載入與解碼期間不顯示估計百分比。";
   $("runChips").replaceChildren();$("runDetails").hidden=true;document.title=baseTitle;
-  message();renderNotice(null);clearSearch();
+  message();inform();renderNotice(null);clearSearch();
   const box=document.createElement("div");box.className="empty";
   if(emptyMark)box.append(emptyMark.cloneNode(true));
   const title=document.createElement("h3");title.textContent=cleared?"工作區已清除":deleted?"結果已刪除":"從一段錄音開始";
@@ -165,7 +216,7 @@ function showMeta(meta){
   const waiting=meta.status==="queued"||meta.status==="uploading";
   $("runChips").replaceChildren(...(waiting?[]:[chip(`${actual==="cuda"?"GPU":actual.toUpperCase()} · ${meta.compute_type||"int8"}`)]),...(meta.fallback_reason?[chip("已回退 CPU，速度較慢","warn")]:[]),...(meta.request.submitted_by?[chip(`送出：${meta.request.submitted_by}`)]:[]));
   $("runDetails").hidden=false;
-  if(meta.error)message(meta.error);else if(finished)message("轉錄完成，可下載整理用 MD。");
+  if(meta.error)message(meta.error);else if(finished)inform("轉錄完成，可下載整理用 MD。");
   renderNotice(meta);
   mountCutChecks();
   document.querySelectorAll("[data-format]").forEach(b=>b.disabled=meta.status==="queued");
@@ -250,7 +301,7 @@ function renderNotice(meta){
 function refreshNoticeSoon(){ clearTimeout(review.timer);review.timer=setTimeout(()=>{if(review.meta&&review.meta===selected)renderNotice(review.meta);},150); }
 function flash(node){
   if(!node)return;
-  node.scrollIntoView?.({block:"center",behavior:"smooth"});
+  node.scrollIntoView?.({block:"center",behavior:scrollBehavior()});
   setClass(node,"flash",true);setTimeout(()=>setClass(node,"flash",false),1600);
 }
 function jumpToTarget(target){
@@ -321,16 +372,21 @@ async function flushEdits(){
 }
 function editControls(original,inserted=null){
   const key=inserted?.key||`s:${original.segment_id}`;
+  const stampLabel=inserted?"人工新增":time(original.start_sec);
   const box=document.createElement("div");box.className="segment-editor";
   const input=document.createElement("textarea");input.rows=2;input.maxLength=12000;
-  input.setAttribute?.("aria-label",inserted?"新增語句":"修訂語句");
+  input.setAttribute?.("aria-label",inserted?"新增語句":`修訂 ${stampLabel} 語句`);
   let value=editor.map.get(key)||{key,anchor:0,text:original.text,deleted:!!original?.outside_audio&&!inserted,start_sec:null,end_sec:null};
   input.value=value.text;input.disabled=value.deleted;input.rows=1;
-  const fit=()=>{if(input.style&&input.scrollHeight){input.style.height="auto";input.style.height=`${input.scrollHeight}px`;}};
-  requestFrame(fit);
+  const fit=()=>{if(nativeFit)return;if(input.style&&input.scrollHeight){input.style.height="auto";input.style.height=`${input.scrollHeight}px`;}};
+  if(!nativeFit)requestFrame(fit);
   const tools=document.createElement("div");tools.className="edit-tools";
   const remove=document.createElement("button");remove.type="button";remove.className="secondary";
-  remove.textContent=value.deleted?"復原刪除":"刪除語句";
+  const syncRemoveLabel=()=>{
+    remove.textContent=value.deleted?"復原刪除":"刪除語句";
+    remove.setAttribute?.("aria-label",`${value.deleted?"復原刪除":"刪除"} ${stampLabel} 語句`);
+  };
+  syncRemoveLabel();
   let restore=null;
   // 只有與原文不同時才顯示「還原原文」，並標記已修訂。
   function markEdited(){
@@ -341,19 +397,22 @@ function editControls(original,inserted=null){
   function change(patch){value={...value,...patch};queueRevision(value);markEdited();}
   input.oninput=()=>{change({text:input.value});fit();};
   input.onkeydown=event=>{
+    if(composing(event))return;
     if(event.altKey&&(event.key==="ArrowUp"||event.key==="ArrowDown")){event.preventDefault();moveFocus(box,event.key==="ArrowUp"?-1:1);}
     else if(event.ctrlKey&&event.key==="Enter"&&!inserted){event.preventDefault();insertSentence(original.segment_id);}
     else if(event.key==="Escape")input.blur();
   };
-  remove.onclick=()=>{change({deleted:!value.deleted});input.disabled=value.deleted;remove.textContent=value.deleted?"復原刪除":"刪除語句";};
+  remove.onclick=()=>{change({deleted:!value.deleted});input.disabled=value.deleted;syncRemoveLabel();};
   tools.append(remove);
   if(!inserted&&original.outside_audio){const note=document.createElement("span");note.className="hint outside-note";note.textContent="此段起點超出分段音訊，可能是模型自行生成，已自動排除；回聽確認後可復原。";tools.append(note);}
   if(!inserted){
     restore=document.createElement("button");restore.type="button";restore.className="secondary";restore.textContent="還原原文";
-    restore.onclick=()=>{input.value=original.text;input.disabled=false;remove.textContent="刪除語句";change({text:original.text,deleted:false});};
+    restore.setAttribute?.("aria-label",`還原 ${stampLabel} 原文`);
+    restore.onclick=()=>{input.value=original.text;input.disabled=false;value={...value,deleted:false};syncRemoveLabel();change({text:original.text,deleted:false});};
     tools.append(restore);
     for(const [label,anchor] of [["前方新增",original.segment_id-1],["後方新增",original.segment_id]]){
       const add=document.createElement("button");add.type="button";add.className="secondary";add.textContent=label;
+      add.setAttribute?.("aria-label",`在 ${stampLabel} ${label}語句`);
       add.onclick=()=>insertSentence(anchor);tools.append(add);
     }
   }else{
@@ -430,15 +489,17 @@ function cutCheckNode(check){
   adopt.textContent=applied?"已採用核對版本":"採用核對版本";adopt.disabled=applied||!check.text;
   adopt.onclick=()=>adoptCutCheck(check);
   const copy=document.createElement("button");copy.type="button";copy.className="secondary";copy.textContent="複製核對版本";copy.disabled=!check.text;
-  copy.onclick=async()=>{try{await navigator.clipboard.writeText(check.text);message("核對版本已複製。");}catch{message("無法自動複製，請手動選取核對版本文字。");}};
+  copy.onclick=async()=>{if(await copyText(check.text))inform("核對版本已複製。");else message("無法自動複製，請手動選取核對版本文字。");};
   tools.append(adopt,copy);body.append(hint,text,tools);node.append(stamp,body);
   return node;
 }
 async function adoptCutCheck(check){
   const current=editor;
   if(!current?.ready||current.inserting||!check.text||cutCheckApplied(check))return;
-  if(!confirm(`以核對版本取代第 ${check.segment_ids[0]}～${check.segment_ids[check.segment_ids.length-1]} 段？
-原段落會標為刪除，仍可逐段復原；新增的核對版本也可刪除。`))return;
+  const ticket=generation;
+  if(!await confirmAction({title:"採用切點核對版本",body:`以核對版本取代第 ${check.segment_ids[0]}～${check.segment_ids[check.segment_ids.length-1]} 段？
+原段落會標為刪除，仍可逐段復原；新增的核對版本也可刪除。`,confirmText:"採用核對版本"}))return;
+  if(ticket!==generation||editor!==current||!current.ready||current.inserting||cutCheckApplied(check))return;
   current.inserting=true;showSaveStatus();updateButtons();
   let wrote=false,failure="";
   try{
@@ -472,7 +533,7 @@ async function selectJob(id){
   rememberWorkspaceCleared(false);
   const ticket=++generation;
   if(stream)stream.close();
-  rows=[];lastId=0;pendingRows.clear();selected=null;editor=null;renderNotice(null);showSaveStatus();updateButtons();$("copy").disabled=true;document.querySelectorAll("[data-format]").forEach(b=>b.disabled=true);message();$("transcript").replaceChildren();
+  rows=[];lastId=0;pendingRows.clear();selected=null;editor=null;renderNotice(null);showSaveStatus();updateButtons();$("copy").disabled=true;document.querySelectorAll("[data-format]").forEach(b=>b.disabled=true);message();inform();$("transcript").replaceChildren();
   try{
     const meta=await api(`/api/jobs/${id}`);if(ticket!==generation)return;showMeta(meta);
     editor={job:id,ready:false,version:0,map:new Map(),dirty:new Map(),mounted:new Set(),sourceNodes:new Map(),checkNodes:new Set(),checkEls:new Map(),saving:null,error:""};showSaveStatus();
@@ -485,6 +546,8 @@ async function selectJob(id){
       const page=await api(`/api/jobs/${id}/segments?after_id=${lastId}`);
       if(ticket!==generation)return;
       page.forEach(append);if(page.length<200)break;
+      await yieldToMain();
+      if(ticket!==generation)return;
     }
     if(ticket===generation&&selected)renderNotice(selected);
     if(ticket===generation)runSearch();
@@ -503,14 +566,19 @@ async function history(more=false){
   const result=await api(`/api/jobs?offset=${offset}&limit=50`);
   setServerState(result);
   if(!more)$("history").replaceChildren();
+  if(!more&&!result.items.length){
+    const empty=document.createElement("p");empty.className="history-empty";empty.textContent="建立任務後，紀錄會顯示在這裡。";
+    $("history").append(empty);
+  }
   for(const meta of result.items){
     const row=document.createElement("div");row.className="historyrow";
-    const name=document.createElement("button");name.className="secondary name";
-    name.textContent=meta.request.title||meta.request.source_name;
+    const name=document.createElement("button");name.type="button";name.className="secondary name";
+    const titleText=meta.request.title||meta.request.source_name;
+    name.textContent=titleText;
     const state=meta.status==="queued"&&meta.queue_position?`排隊第 ${meta.queue_position} 位`:(meta.status==="transcribing"&&executionLabels[meta.execution_state])||labels[meta.status];
     const detail=document.createElement("small");detail.textContent=`${meta.request.submitted_by?meta.request.submitted_by+" · ":""}${new Date(meta.created_at).toLocaleString()} · ${state} · ${time(meta.last_position_sec)}`;
     name.append(detail);name.onclick=()=>selectJob(meta.job_id);row.append(name);
-    if(terminal.has(meta.status)){const del=document.createElement("button");del.className="secondary delete";del.textContent="刪除";del.onclick=async()=>{if(!confirm("刪除這份本機結果？原始錄影不受影響。"))return;try{if(selected?.job_id===meta.job_id&&(editor?.inserting||!await flushEdits()))return;await api(`/api/jobs/${meta.job_id}`,{method:"DELETE"});if(selected?.job_id===meta.job_id)resetWorkspace({deleted:true});await history();}catch(e){message(e.message);}};row.append(del);}
+    if(terminal.has(meta.status)){const del=document.createElement("button");del.type="button";del.className="secondary delete";del.textContent="刪除";del.setAttribute?.("aria-label",`刪除「${titleText}」`);del.onclick=async()=>{if(!await confirmAction({title:"刪除本機紀錄",body:`刪除「${titleText}」？原始錄影不受影響。`,confirmText:"刪除",danger:true}))return;try{if(selected?.job_id===meta.job_id&&(editor?.inserting||!await flushEdits()))return;await api(`/api/jobs/${meta.job_id}`,{method:"DELETE"});if(selected?.job_id===meta.job_id)resetWorkspace({deleted:true});await history();}catch(e){message(e.message);}};row.append(del);}
     $("history").append(row);
   }
   historyOffset=offset+result.items.length;$("more").hidden=historyOffset>=result.total;
@@ -519,7 +587,7 @@ function setServerState(result){ active=result.active_id;queueIds=result.queue||
 function pollKey(){ return `${active}|${queueIds.join()}`; }
 // 檢視歷史結果會關閉其餘 SSE；執行槽位與排隊（可能是其他裝置送出的）仍需獨立更新，不改動目前預覽。
 async function refreshActive(){
-  if(activePollPending)return;
+  if(activePollPending||document.hidden)return;
   const observed=pollKey();activePollPending=true;
   try{
     const result=await api("/api/jobs?limit=1");
@@ -554,9 +622,11 @@ $("continueFile").onchange=async()=>{
   const target=selected;message();
   if(file.size!==target.request.expected_bytes){message(`檔案大小與原任務不同，請選擇原始檔「${target.request.source_name}」。`);return;}
   const model=$("model").value||target.request.model,threads=Number($("threads").value)||target.request.cpu_threads;
-  if(!confirm(`將從 ${time(target.last_position_sec)} 續跑「${target.request.title||target.request.source_name}」。
+  const ticket=generation;
+  if(!await confirmAction({title:"從已保存位置續跑",body:`將從 ${time(target.last_position_sec)} 續跑「${target.request.title||target.request.source_name}」。
 使用目前左側設定：模型 ${model}、${threads} 執行緒、裝置 ${$("device").value||"auto"}。
-接縫附近可能漏句或重複，完成後請回聽確認。`))return;
+接縫附近可能漏句或重複，完成後請回聽確認。`,confirmText:"開始續跑"}))return;
+  if(ticket!==generation||selected?.job_id!==target.job_id)return;
   submitting=true;updateButtons();
   try{
     if(editor&&!await flushEdits())return;
@@ -579,10 +649,12 @@ $("pauseResume").onclick=async()=>{
 };
 $("cancel").onclick=async()=>{
   if(!selected)return;
+  const id=selected.job_id,ticket=generation;
   const owner=selected.request.submitted_by;
   const others=owner&&owner!==nickname()?`這是 ${owner} 送出的任務。\n`:"";
-  if(!confirm(`${others}${selected.status==="queued"?"取消排隊？檔案會刪除，需要時請重新送出。":"取消這次轉錄？\n已轉出的文字會保留，之後可從已保存位置續跑。"}`))return;
-  const id=selected.job_id,ticket=generation;
+  const queued=selected.status==="queued";
+  if(!await confirmAction({title:queued?"取消排隊":"取消轉錄",body:`${others}${queued?"取消排隊？檔案會刪除，需要時請重新送出。":"取消這次轉錄？\n已轉出的文字會保留，之後可從已保存位置續跑。"}`,confirmText:queued?"取消排隊":"取消轉錄",danger:true}))return;
+  if(ticket!==generation||selected?.job_id!==id)return;
   try{
     const promise=api(`/api/jobs/${id}/cancel`,{method:"POST"});
     if(xhr)xhr.abort();
@@ -597,10 +669,9 @@ $("copy").onclick=async()=>{
   if(editor&&!await flushEdits())return;
   if(ticket!==generation||!selected)return;
   const text=`狀態：${labels[selected.status]}${selected.status!=="completed"?"（不完整）":""}\n`+editedRows().map(r=>`[${Number.isFinite(r.start_sec)?time(r.start_sec):"時間未設定"}] ${r.text}`).join("\n");
-  try{
-    await navigator.clipboard.writeText(text);
-    if(ticket===generation)message("逐字稿已複製。");
-  }catch{
+  if(await copyText(text)){
+    if(ticket===generation)inform("逐字稿已複製。");
+  }else{
     if(ticket!==generation)return;
     message("無法自動複製，請選取預覽文字後按 Ctrl+C。");
     const range=document.createRange();range.selectNodeContents($("transcript"));
@@ -610,7 +681,7 @@ $("copy").onclick=async()=>{
 
 document.querySelectorAll("[data-format]").forEach(button=>button.onclick=async()=>{
   if(!selected)return;
-  if($("exportMenu").open)$("exportMenu").open=false;
+  $("exportMenu").hidePopover?.();
   const ticket=generation;
   if(button.dataset.variant!=="raw"){
     if(editor?.inserting||(editor&&!editor.ready))return;
@@ -652,10 +723,10 @@ function stepSearch(step){
 function clearSearch(){ $("search").value="";runSearch(); }
 let searchTimer=null;
 $("search").oninput=()=>{clearTimeout(searchTimer);searchTimer=setTimeout(runSearch,150);};
-$("search").onkeydown=event=>{if(event.key==="Enter"){event.preventDefault();if(!search.matches.length)runSearch();stepSearch(event.shiftKey?-1:1);}else if(event.key==="Escape")clearSearch();};
+$("search").onkeydown=event=>{if(composing(event))return;if(event.key==="Enter"){event.preventDefault();if(!search.matches.length)runSearch();stepSearch(event.shiftKey?-1:1);}else if(event.key==="Escape")clearSearch();};
 $("searchNext").onclick=()=>stepSearch(1);$("searchPrev").onclick=()=>stepSearch(-1);
 $("transcript").onscroll=updateJumpLatest;
-$("jumpLatest").onclick=()=>{const box=$("transcript");box.scrollTo?.({top:box.scrollHeight,behavior:"smooth"});};
+$("jumpLatest").onclick=()=>{const box=$("transcript");box.scrollTo?.({top:box.scrollHeight,behavior:scrollBehavior()});};
 $("addFirst").onclick=()=>insertSentence(0);
 if(typeof window!=="undefined")window.addEventListener("beforeunload",event=>{if(editor?.dirty.size||editor?.saving||editor?.inserting){event.preventDefault();event.returnValue="";}});
 $("refresh").onclick=()=>history().catch(e=>message(e.message));$("more").onclick=()=>history(true).catch(e=>message(e.message));
@@ -671,7 +742,16 @@ function updateModelWarning(){
 $("nickname").onchange=()=>stored(nicknameKey,String($("nickname").value||"").trim());
 $("model").onchange=updateModelWarning;$("device").onchange=updateModelWarning;
 function durationText(seconds){ return seconds%3600===0?`${seconds/3600} 小時`:`${Math.round(seconds/60)} 分鐘`; }
+function bindDialogLightDismiss(){
+  const dialog=$("confirmDialog");
+  if(!dialog||typeof HTMLDialogElement==="undefined"||"closedBy" in HTMLDialogElement.prototype)return;
+  let pressedOutside=false;
+  const outside=(e)=>{const r=dialog.getBoundingClientRect();return e.clientX<r.left||e.clientX>r.right||e.clientY<r.top||e.clientY>r.bottom;};
+  dialog.addEventListener?.("pointerdown",e=>{pressedOutside=outside(e);});
+  dialog.addEventListener?.("pointerup",e=>{if(pressedOutside&&outside(e))dialog.close("");});
+}
 async function init(){
+  bindDialogLightDismiss();
   const ticket=generation;
   const config=await api("/api/session");csrf=config.csrf;
   $("logoutForm").hidden=!config.can_logout;
@@ -686,5 +766,6 @@ async function init(){
   updateModelWarning();
   await history();await restoreWorkspace(ticket);updateButtons();
   setInterval(refreshActive,2000);
+  document.addEventListener?.("visibilitychange",()=>{if(!document.hidden)refreshActive();});
 }
 init().catch(e=>message(e.message));

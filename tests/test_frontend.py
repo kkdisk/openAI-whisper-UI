@@ -37,3 +37,29 @@ def test_hidden_controls_stay_hidden():
     assert tags, "預期至少有一個 hidden 元素"
     for tag in tags:
         assert re.search(rf"{tag}\[hidden\][^{{]*\{{[^}}]*display:\s*none", css), tag
+
+
+def test_modern_html_primitives_and_accessibility():
+    """確認原生對話框、Popover、Skip link 與無障礙結構存在於首頁。"""
+    html = (Path(__file__).resolve().parents[1] / "app" / "static" / "index.html").read_text(
+        encoding="utf-8"
+    )
+    assert '<meta name="text-scale" content="scale">' in html
+    assert 'href="#jobTitle"' in html
+    assert '<search class="search-box">' in html
+    assert '<dialog id="confirmDialog"' in html
+    assert 'popover="auto"' in html
+    assert 'role="region"' in html
+
+
+def test_static_js_avoids_trusted_types_sinks():
+    """配合 CSP require-trusted-types-for 'script'，靜態 JS 不可使用危險 DOM sink。"""
+    import re
+
+    static_dir = Path(__file__).resolve().parents[1] / "app" / "static"
+    forbidden = re.compile(
+        r"\b(innerHTML|outerHTML|insertAdjacentHTML)\b|document\.write\s*\(|\beval\s*\("
+    )
+    for path in sorted(static_dir.glob("*.js")):
+        text = path.read_text(encoding="utf-8")
+        assert not forbidden.search(text), f"{path.name} 不可使用危險 DOM/eval sink"

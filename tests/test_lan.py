@@ -102,8 +102,12 @@ def test_other_devices_must_log_in(tmp_path):
         assert "session" not in page.cookies, "未登入不可取得工作階段"
         assert c.get("/api/jobs").status_code == 401
         assert c.get("/static/style.css").status_code == 200
+        assert c.get("/static/login.js").status_code == 200
         form = c.get("/login")
         assert form.status_code == 200 and 'name="password"' in form.text
+        assert 'for="password"' in form.text
+        assert 'id="togglePassword"' in form.text
+        assert "/static/login.js" in form.text
 
         wrong = login(c, "nope")
         assert wrong.status_code == 401 and "密碼不正確" in wrong.text

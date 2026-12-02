@@ -5,7 +5,7 @@ const fs = require("node:fs");
 const vm = require("node:vm");
 const path = require("node:path");
 
-function setup({stored=null,blocked=false}={}){
+function setup({stored=null,blocked=false,css=undefined}={}){
   const elements = new Map();
   const values = new Map(stored===null?[]:[["local-transcript.workspace-cleared",stored]]);
   const node = () => ({disabled:false,dataset:{},children:[],replaceChildren(...items){this.children=items;},append(...items){this.children.push(...items);},insertBefore(item,next){this.children.splice(this.children.indexOf(next),0,item);},setAttribute(){},removeAttribute(){},focus(){this.focused=true;}});
@@ -16,7 +16,7 @@ function setup({stored=null,blocked=false}={}){
     createElement:node,
   };
   // Bootstrap remains pending; tests drive the actual UI functions with controlled responses.
-  const context = vm.createContext({document, fetch:()=>new Promise(()=>{}), setTimeout, clearTimeout, setInterval:()=>0});
+  const context = vm.createContext({document, CSS:css, fetch:()=>new Promise(()=>{}), setTimeout, clearTimeout, setInterval:()=>0});
   Object.defineProperty(context,"sessionStorage",{get(){
     if(blocked)throw new Error("storage blocked");
     return {getItem:key=>values.get(key)??null,setItem:(key,value)=>values.set(key,value),removeItem:key=>values.delete(key)};
@@ -245,7 +245,9 @@ test("clearing is blocked while a new job creation request is pending",async()=>
 
 test("late cancellation response cannot restore a cleared job",async()=>{
   const {evaluate,context}=setup();seedCompleted(evaluate,"transcribing");context.confirm=()=>true;
-  evaluate(`api=()=>new Promise(resolve=>{globalThis.finishCancel=resolve;});var cancelling=$("cancel").onclick();showMeta({...saved,status:'completed'});`);
+  evaluate(`api=()=>new Promise(resolve=>{globalThis.finishCancel=resolve;});var cancelling=$("cancel").onclick();`);
+  await evaluate("Promise.resolve()");
+  evaluate(`showMeta({...saved,status:'completed'});`);
   assert.equal(evaluate("clearWorkspace()"),true);
   evaluate("finishCancel({...saved,status:'cancelling'})");await evaluate("cancelling");
   assert.equal(evaluate("selected"),null);assert.equal(evaluate("active"),null);
@@ -259,6 +261,7 @@ for(const reject of [false,true]){
     const writing=elements.get("copy").onclick();
     assert.equal(evaluate("clearWorkspace()"),true);finish();await writing;
     assert.equal(elements.get("message").textContent,"");
+    assert.equal(elements.get("info").textContent,"");
   });
 }
 
@@ -637,7 +640,8 @@ test("partial results demote the MD download and say where they stop",()=>{
   evaluate(`xhr=null;showMeta({...selected,status:"completed"});`);
   assert.equal(exports[0].className,"");
   assert.equal(elements.get("startLabel").textContent,"開始轉錄");
-  assert.match(elements.get("message").textContent,/轉錄完成/);
+  assert.match(elements.get("info").textContent,/轉錄完成/);
+  assert.equal(elements.get("message").textContent,"","成功訊息不放在警示區");
 });
 
 test("warnings become a short notice with jump targets and marked segments",async()=>{
@@ -751,4 +755,155 @@ test("reopening the page prefers the job this browser submitted",async()=>{
   assert.equal(evaluate("asked.join()"),"/api/jobs/MINE,/api/jobs/latest,OTHER");
   await evaluate(`asked=[];shared=true;restoreWorkspace();`);
   assert.equal(evaluate("asked.join()"),"/api/jobs/MINE","區網模式不自動打開別人的任務");
+});
+
+test("Enter and Esc while an input method is composing do not trigger search",()=>{
+  const {evaluate,elements}=setup();
+  evaluate(`var stepped=0;stepSearch=()=>{stepped++;};search={matches:[{}],index:-1};`);
+  let prevented=false;
+  elements.get("search").onkeydown({key:"Enter",isComposing:true,preventDefault(){prevented=true;}});
+  elements.get("search").onkeydown({key:"Enter",keyCode:229,preventDefault(){prevented=true;}});
+  assert.equal(evaluate("stepped"),0);assert.equal(prevented,false);
+  elements.get("search").onkeydown({key:"Enter",preventDefault(){prevented=true;}});
+  assert.equal(evaluate("stepped"),1);assert.equal(prevented,true);
+});
+
+test("copy falls back to a temporary field when the clipboard API is unavailable",async()=>{
+  const {evaluate,elements,context}=setup();seedCompleted(evaluate);
+  let copied=null;
+  context.navigator={};
+  evaluate(`document.body={append(node){globalThis.field=node;node.remove=()=>{};node.select=()=>{};}};
+    document.execCommand=command=>{globalThis.copiedText=command==="copy"?field.value:null;return true;};`);
+  await elements.get("copy").onclick();
+  copied=evaluate("copiedText");
+  assert.match(copied,/API GLT-123/);
+  assert.equal(elements.get("info").textContent,"逐字稿已複製。");
+  assert.equal(elements.get("message").textContent,"");
+});
+
+test("background tabs skip the activity poll",async()=>{
+  const {evaluate}=setup();
+  await evaluate(`var polls=0;api=async()=>{polls++;return {active_id:null,items:[],total:0};};
+    document.hidden=true;refreshActive();`);
+  assert.equal(evaluate("polls"),0);
+  await evaluate(`document.hidden=false;refreshActive();`);
+  assert.equal(evaluate("polls"),1);
+});
+
+test("native field-sizing skips JS height writes while fallback sets scrollHeight",async()=>{
+  const supported=setup({css:{supports:(p,v)=>p==="field-sizing"&&v==="content"}});
+  await seedEditor(supported.evaluate);
+  const sInput=supported.elements.get("transcript").children[0].children[1].children[0];
+  sInput.style={};sInput.scrollHeight=88;sInput.value="abc";sInput.oninput();
+  assert.equal(sInput.style.height,undefined);
+  supported.evaluate("clearTimeout(editor.timer)");
+
+  const fallback=setup({css:{supports:()=>false}});
+  await seedEditor(fallback.evaluate);
+  const fInput=fallback.elements.get("transcript").children[0].children[1].children[0];
+  fInput.style={};fInput.scrollHeight=88;fInput.value="abc";fInput.oninput();
+  assert.equal(fInput.style.height,"88px");
+  fallback.evaluate("clearTimeout(editor.timer)");
+});
+
+test("scrollBehavior respects prefers-reduced-motion",()=>{
+  const {evaluate,context}=setup();
+  context.window=context;
+  context.matchMedia=q=>({matches:q==="(prefers-reduced-motion: reduce)"});
+  assert.equal(evaluate("scrollBehavior()"),"auto");
+  context.matchMedia=()=>({matches:false});
+  assert.equal(evaluate("scrollBehavior()"),"smooth");
+});
+
+test("confirmAction drives native dialog, reads returnValue and resets stale state",async()=>{
+  const {evaluate,elements}=setup();
+  const dialog=elements.get("confirmDialog");
+  const handlers={};
+  dialog.addEventListener=(name,fn)=>{handlers[name]=fn;};
+  dialog.showModal=()=>{dialog.opened=true;dialog.returnValue="confirm";handlers.close();};
+  const ok=await evaluate(`confirmAction({title:"刪除",body:"確定刪除？",confirmText:"刪除",danger:true})`);
+  assert.equal(ok,true);
+  assert.equal(dialog.opened,true);
+  assert.equal(dialog.returnValue,"");
+  assert.equal(elements.get("confirmTitle").textContent,"刪除");
+  assert.equal(elements.get("confirmBody").textContent,"確定刪除？");
+  assert.equal(elements.get("confirmOk").textContent,"刪除");
+  assert.match(elements.get("confirmOk").className,/danger/);
+  dialog.showModal=()=>{dialog.returnValue="";handlers.close();};
+  const cancelled=await evaluate(`confirmAction({title:"其他",body:"確認？"})`);
+  assert.equal(cancelled,false);
+  assert.doesNotMatch(elements.get("confirmOk").className,/danger/);
+});
+
+test("empty history renders DOM placeholder and repeated controls carry context aria-labels",async()=>{
+  const {evaluate,elements}=setup();
+  await evaluate(`api=async()=>({items:[],total:0,active_id:null});history();`);
+  const historyBox=elements.get("history");
+  assert.equal(historyBox.children.length,1);
+  assert.equal(historyBox.children[0].className,"history-empty");
+  assert.match(historyBox.children[0].textContent,/紀錄會顯示在這裡/);
+
+  const attrs=new Map();
+  evaluate(`
+    const origCreate=document.createElement;
+    document.createElement=tag=>{
+      const el=origCreate(tag);
+      el.attrs={};
+      el.setAttribute=(k,v)=>{el.attrs[k]=v;};
+      return el;
+    };
+  `);
+  await evaluate(`api=async()=>({items:[{job_id:"J1",status:"completed",created_at:0,last_position_sec:12,request:{title:"週會"}}],total:1,active_id:null});history();`);
+  const delButton=historyBox.children[0].children[1];
+  assert.equal(delButton.attrs["aria-label"],"刪除「週會」");
+
+  await seedEditor(evaluate,"completed");
+  const segBox=elements.get("transcript").children[0].children[1];
+  const [textarea,tools]=segBox.children;
+  assert.equal(textarea.attrs["aria-label"],"修訂 00:00:00 語句");
+  assert.equal(tools.children[0].attrs["aria-label"],"刪除 00:00:00 語句");
+  tools.children[0].onclick();
+  assert.equal(tools.children[0].attrs["aria-label"],"復原刪除 00:00:00 語句");
+  evaluate("clearTimeout(editor.timer)");
+});
+
+test("copyText restores focus after fallback and surfaces error when both paths fail",async()=>{
+  const {evaluate,elements,context}=setup();seedCompleted(evaluate);
+  let restored=false,removed=false;
+  context.navigator={clipboard:{writeText:async()=>{throw new Error("http context");}}};
+  evaluate(`
+    document.activeElement={focus(opts){globalThis.focusOpts=opts;}};
+    document.body={append(node){globalThis.tempField=node;node.remove=()=>{globalThis.fieldRemoved=true;};node.select=()=>{};}};
+    document.execCommand=()=>false;
+    document.createRange=()=>({selectNodeContents(){}});
+    window={getSelection:()=>({removeAllRanges(){},addRange(){}})};
+  `);
+  await elements.get("copy").onclick();
+  restored=!!evaluate("globalThis.focusOpts?.preventScroll");
+  removed=!!evaluate("globalThis.fieldRemoved");
+  assert.equal(restored,true);
+  assert.equal(removed,true);
+  assert.match(elements.get("message").textContent,/無法自動複製/);
+  assert.equal(elements.get("info").textContent,"");
+});
+
+test("yieldToMain prefers scheduler.yield when available",async()=>{
+  const {evaluate,context}=setup();
+  let yielded=false;
+  context.window={scheduler:{yield:async()=>{yielded=true;}}};
+  await evaluate("yieldToMain()");
+  assert.equal(yielded,true);
+});
+
+test("adoptCutCheck aborts if editor becomes busy while waiting for confirmation",async()=>{
+  const {evaluate}=setup();await seedEditor(evaluate);
+  await evaluate(`
+    var posted=0;
+    confirm=()=>true;
+    api=async()=>{posted++;return {version:1,rows:[]};};
+    const pending=adoptCutCheck({cut_sec:8,start_sec:0,end_sec:10,segment_ids:[1],agree:false,score:0.4,raw_text:"fixed",text:"fixed"});
+    editor.inserting=true;
+    pending;
+  `);
+  assert.equal(evaluate("posted"),0);
 });

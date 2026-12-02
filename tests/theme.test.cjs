@@ -10,9 +10,11 @@ function setup({stored=null,dark=false,blocked=false}={}){
   const values=new Map(stored===null?[]:[["local-transcript.theme",stored]]);
   const listeners={},windowListeners={},controlListeners={};
   const dataset={};
+  const meta={content:"light dark"};
   const control={value:"system",addEventListener:(event,callback)=>{controlListeners[event]=callback;}};
   const system={matches:dark,addEventListener:(event,callback)=>{listeners.system=callback;}};
   const document={documentElement:{dataset},readyState:"loading",getElementById:()=>control,
+    querySelector:sel=>sel==='meta[name="color-scheme"]'?meta:null,
     addEventListener:(event,callback)=>{listeners[event]=callback;}};
   const window={matchMedia:()=>system,addEventListener:(event,callback)=>{windowListeners[event]=callback;}};
   Object.defineProperty(window,"localStorage",{get(){
@@ -20,7 +22,7 @@ function setup({stored=null,dark=false,blocked=false}={}){
     return {getItem:key=>values.get(key)??null,setItem:(key,value)=>values.set(key,value)};
   }});
   vm.runInNewContext(source,{window,document});
-  return {dataset,values,control,
+  return {dataset,values,control,meta,
     ready(){listeners.DOMContentLoaded();},
     choose(value){control.value=value;controlListeners.change();},
     systemDark(value){system.matches=value;listeners.system();},
@@ -65,4 +67,12 @@ test("other tabs update preference and clearing storage restores system mode",()
   assert.equal(ui.control.value,"light");
   ui.storage(null,null);assert.equal(ui.dataset.theme,"dark");
   assert.equal(ui.control.value,"system");
+});
+
+test("color-scheme meta stays synchronized with preference",()=>{
+  const ui=setup({dark:true});ui.ready();
+  assert.equal(ui.meta.content,"light dark");
+  ui.choose("light");assert.equal(ui.meta.content,"light");
+  ui.choose("dark");assert.equal(ui.meta.content,"dark");
+  ui.choose("system");assert.equal(ui.meta.content,"light dark");
 });

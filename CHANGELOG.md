@@ -1,5 +1,13 @@
 # 版本紀錄
 
+## v0.11.1
+
+Web UI 現代化、無障礙與離線／區網體驗改進：
+
+- **互動與輸入修正**：中文輸入法組字時按 Enter／Esc 不再誤觸搜尋跳轉或離開編輯；支援原生 `field-sizing: content` 的瀏覽器不再以 JS 重算高度；將成功提示（`role="status"`）與錯誤警示（`role="alert"`）分離；背景分頁暫停活動輪詢；依系統「減少動態效果」切換捲動行為與進度條動畫。
+- **原生元件與無障礙／觸控體驗**：以原生 `<dialog>` 取代 4 處阻塞式 `confirm()`；「其他格式」與「鍵盤操作 ⓘ」改為原生 `popover`（支援點外部／Esc 關閉與鍵盤／觸控開啟，並以 CSS Anchor Positioning 漸進增強）；補齊 Skip link、`<search>` 地標、表單 `for`/`id` 與 `aria-describedby`、重複按鈕上下文 `aria-label`、DOM 歷史空狀態與 Windows 高對比模式（`forced-colors`）支援；字級改用 `rem` 並支援 OS 文字縮放，放大觸控目標，觸控裝置點擊語句編輯或已刪除語句時展開單句操作列；左側表單改採動態捲動陰影。
+- **長檔效能、區網登入與安全強化**：長逐字稿第 21 段起啟用 `content-visibility: auto`，多頁載入時讓出主執行緒；區網 HTTP 環境補上純文字剪貼簿備援；區網登入頁新增無 inline script 的顯示／隱藏密碼切換；強化安全標頭（CSP 加入 `form-action 'self'` 與 `require-trusted-types-for 'script'`，新增 `X-Frame-Options`、COOP、CORP、`Permissions-Policy`），`/static/` 改用 `Cache-Control: no-cache`。
+
 ## v0.11.0
 
 - **排隊**：已有任務在跑時，按鈕改為「加入排隊」，照常上傳，傳完即排隊，前一個結束後依送出順序自動開始；續跑也會排隊。排隊中的任務顯示「排隊中 · 第 N 位」，可取消。最多排 5 個（含上傳中）；服務重新啟動時仍在排隊的任務標為中斷，需重新送出。

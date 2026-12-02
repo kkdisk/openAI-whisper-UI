@@ -9,6 +9,8 @@
   function apply() {
     document.documentElement.dataset.theme = preference === "system" ? (system?.matches ? "dark" : "light") : preference;
     document.documentElement.dataset.themePreference = preference;
+    const meta = document.querySelector?.('meta[name="color-scheme"]');
+    if (meta) meta.content = preference === "system" ? "light dark" : preference;
     if (control) control.value = preference;
   }
   apply();
