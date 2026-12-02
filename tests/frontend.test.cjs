@@ -646,6 +646,26 @@ test("warnings become a short notice with jump targets and marked segments",asyn
   assert.doesNotMatch(evaluate("editor.sourceNodes.get(2).className"),/needs-review/);
 });
 
+test("review chips at the same time are merged and cycle through their segments",async()=>{
+  const {evaluate,elements}=setup();await seedEditor(evaluate,"transcribing");
+  evaluate(`for(const id of [2,3,4])append({segment_id:id,start_sec:5,end_sec:5,text:"x"+id,outside_audio:true});append({segment_id:5,start_sec:9,end_sec:12,text:"y"});`);
+  evaluate(`var jumps=[];jumpToTarget=t=>jumps.push(t.id);showMeta({...meta,warnings:["timestamp_adjusted@2:t=5-6","timestamp_adjusted@3:t=5-6","timestamp_adjusted@4:t=5-6","timestamp_adjusted@5:t=9-12"]});`);
+  const chips=elements.get("noticeChips").children;
+  assert.deepEqual(chips.map(c=>c.textContent),["00:00:05 ×3","00:00:09"]);
+  assert.match(chips[0].title,/3 處：疑似模型生成，已排除/);
+  for(let n=0;n<4;n++)chips[0].onclick();
+  assert.equal(evaluate("jumps.join()"),"2,3,4,2");
+});
+
+test("more than twelve review times leave a count of the remaining segments",async()=>{
+  const {evaluate,elements}=setup();await seedEditor(evaluate,"transcribing");
+  evaluate(`for(let id=2;id<=16;id++)append({segment_id:id,start_sec:id*10,end_sec:id*10+1,text:"t"+id});`);
+  evaluate(`showMeta({...meta,warnings:[...Array.from({length:15},(_,i)=>"timestamp_adjusted@"+(i+2)+":t=0-1"),"timestamp_adjusted@16:t=0-1"]});`);
+  const chips=elements.get("noticeChips").children;
+  assert.equal(chips.length,13);
+  assert.equal(chips[12].textContent,"另 4 處");
+});
+
 test("restore appears only after a sentence differs from the original",async()=>{
   const {evaluate,elements}=setup();await seedEditor(evaluate);
   const box=elements.get("transcript").children[0].children[1];

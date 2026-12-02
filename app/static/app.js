@@ -191,12 +191,25 @@ function renderNotice(meta){
   setClass($("notice"),"ok",!targets.length&&!other);
   $("noticeTitle").textContent=parts.length?`需回聽確認：${parts.join("・")}`:`切點自動核對：${checks.length} 個全部一致`;
   $("nextReview").hidden=!targets.length;
-  const chips=targets.slice(0,12).map(target=>{
+  // 同一時間點常有多段（例如連續被排除的生成文字），合併為一個「時間 ×n」按鈕，重複點選依序跳到下一段。
+  const groups=new Map();
+  for(const target of targets){
+    const label=target.sec!=null?time(target.sec):`第 ${target.id} 段`;
+    if(!groups.has(label))groups.set(label,[]);
+    groups.get(label).push(target);
+  }
+  const shown=[...groups].slice(0,12);
+  const chips=shown.map(([label,members])=>{
     const button=document.createElement("button");button.type="button";button.className="secondary time-chip";
-    button.textContent=target.sec!=null?time(target.sec):`第 ${target.id} 段`;button.title=reviewKinds[target.kind];
-    button.onclick=()=>jumpToTarget(target);return button;
+    button.textContent=members.length>1?`${label} ×${members.length}`:label;
+    const kinds=[...new Set(members.map(m=>reviewKinds[m.kind]))].join("、");
+    button.title=members.length>1?`${members.length} 處：${kinds}；再點一次跳到同時間的下一處`:kinds;
+    let next=0;
+    button.onclick=()=>{jumpToTarget(members[next]);next=(next+1)%members.length;};
+    return button;
   });
-  if(targets.length>12)chips.push(chip(`另 ${targets.length-12} 處`));
+  const rest=shown.reduce((sum,[,members])=>sum-members.length,targets.length);
+  if(rest>0)chips.push(chip(`另 ${rest} 處`));
   $("noticeChips").replaceChildren(...chips);
   $("noticeText").textContent=warningSummary(warnings,checks);
 }
