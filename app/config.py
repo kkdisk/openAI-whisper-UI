@@ -5,6 +5,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal, get_args
 
+from app.lan import is_loopback
+
 ROOT = Path(__file__).resolve().parent.parent
 ModelName = Literal["base", "small", "medium", "large-v3-turbo", "breeze-asr-25"]
 TRANSCRIPTION_MODELS = get_args(ModelName)
@@ -43,6 +45,10 @@ class Settings:
     cancel_grace_sec: float = 2
     prompt_tokens: int = 200
     port: int = 8000
+    # 家用區網：預設只監聽本機。由 data/lan.json 載入，見 app/lan.py 與 scripts/setup_lan.py。
+    host: str = "127.0.0.1"
+    allowed_hosts: tuple[str, ...] = ()
+    password_hash: str | None = None
     # 分段（rolling）辨識；參數待 R1 實驗定案，見 tasks/rolling-transcription.md。
     segmentation: str = field(default_factory=_segmentation_default)
     block_sec: float = 600
@@ -61,6 +67,12 @@ class Settings:
             raise ValueError(f"segmentation 須為 {SEGMENTATION_MODES} 之一")
         if not 0 < self.boundary_search_sec < self.block_sec:
             raise ValueError("boundary_search_sec 須大於 0 且小於 block_sec")
+        if not is_loopback(self.host) and not self.password_hash:
+            raise ValueError("開放區網連線必須設定家用密碼")
+
+    @property
+    def lan(self) -> bool:
+        return not is_loopback(self.host)
 
     @property
     def effective_max_duration_sec(self) -> int:

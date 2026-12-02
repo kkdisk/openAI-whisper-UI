@@ -677,3 +677,13 @@ test("restore appears only after a sentence differs from the original",async()=>
   assert.equal(restore.hidden,true);assert.doesNotMatch(box.className,/edited/);
   evaluate("clearTimeout(editor.timer)");
 });
+
+test("logout appears only for devices that signed in over the home network",async()=>{
+  for(const can_logout of [true,false]){
+    const {evaluate,elements}=setup();
+    await evaluate(`api=async path=>path==="/api/session"?{csrf:"x",can_logout:${can_logout},max_duration_sec:3600}:
+      path==="/api/models"?[{name:"small",ready:true}]:path==="/api/jobs/latest"?null:{items:[],total:0,active_id:null};
+      init();`);
+    assert.equal(elements.get("logoutForm").hidden,!can_logout);
+  }
+});

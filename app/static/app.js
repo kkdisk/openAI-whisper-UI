@@ -23,6 +23,8 @@ function chip(text,kind=""){ const node=document.createElement("span");node.clas
 function time(seconds) { if(!Number.isFinite(seconds)||seconds<0)return "未知"; const n=Math.round(seconds);return [Math.floor(n/3600),Math.floor(n/60)%60,n%60].map(x=>String(x).padStart(2,"0")).join(":"); }
 async function api(path, options={}) {
   const response = await fetch(path,{...options,headers:{"X-CSRF-Token":csrf,...options.headers}});
+  // 區網登入逾期或改密碼後，回到登入頁。
+  if(response.status===401&&typeof location!=="undefined")location.href="/login";
   if(!response.ok){let error;try{error=await response.json();}catch{error={message:"本機服務回應異常。"};}throw new Error(error.message);}
   return response.status===204?null:response.json();
 }
@@ -634,6 +636,7 @@ function durationText(seconds){ return seconds%3600===0?`${seconds/3600} 小時`
 async function init(){
   const ticket=generation;
   const config=await api("/api/session");csrf=config.csrf;
+  $("logoutForm").hidden=!config.can_logout;
   $("durationLimit").textContent=durationText(config.max_duration_sec);
   const models=await api("/api/models");$("model").replaceChildren();
   cpuSlowModels=new Set(models.filter(m=>m.cpu_slow).map(m=>m.name));

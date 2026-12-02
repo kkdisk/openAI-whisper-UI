@@ -2,24 +2,45 @@
 
 import asyncio
 import contextlib
+import dataclasses
 import hashlib
+import html
 import json
+import math
 import secrets
 import socket
 import time
 import webbrowser
 from contextlib import asynccontextmanager
-from urllib.parse import quote
+from urllib.parse import parse_qs, quote
 
 from fastapi import FastAPI, Query, Request
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
+from fastapi.responses import (
+    FileResponse,
+    HTMLResponse,
+    JSONResponse,
+    RedirectResponse,
+    Response,
+    StreamingResponse,
+)
 from pydantic import ValidationError
 from starlette.staticfiles import StaticFiles
 
 from app.config import ROOT, Settings
 from app.formatter import export, export_name
 from app.jobs import JobManager
+from app.lan import (
+    LOOPBACK_CLIENTS,
+    LOOPBACK_HOSTS,
+    TOKEN_DAYS,
+    LoginLimiter,
+    check_token,
+    issue_token,
+    load_lan_settings,
+    local_addresses,
+    verify_password,
+)
 from app.models import list_models, offline_mode
 from app.revisions import RevisionWrite, read_revisions, revised_segments, write_revision
 from app.schemas import (
@@ -33,19 +54,27 @@ from app.schemas import (
     TerminalData,
 )
 
+AUTH_COOKIE = "lan_auth"
+# 區網模式下未登入也可取得的路徑：登入頁本身與不含資料的靜態檔。
+LOGIN_PUBLIC = {"/login"}
+
 
 class LocalAccess:
-    """在讀取請求內容之前驗證本機來源與記憶體憑證。"""
+    """在讀取請求內容之前驗證來源與記憶體憑證；區網連線另需家用密碼登入。"""
 
-    def __init__(self, app, session, csrf, port):
+    def __init__(self, app, session, csrf, settings):
         self.app, self.session, self.csrf = app, session, csrf
-        self.hosts = {f"127.0.0.1:{port}", f"localhost:{port}"}
+        self.password_hash = settings.password_hash
+        names = list(LOOPBACK_HOSTS)
+        if settings.lan:
+            names += local_addresses() + list(settings.allowed_hosts)
+        self.hosts = {f"{name}:{settings.port}" for name in names}
 
     async def __call__(self, scope, receive, send):
         if scope["type"] != "http":
             return await self.app(scope, receive, send)
         headers = {k.decode().lower(): v.decode() for k, v in scope["headers"]}
-        host = headers.get("host", "")
+        host = headers.get("host", "").lower()
         origin = headers.get("origin")
         allowed = (
             host in self.hosts
@@ -54,6 +83,22 @@ class LocalAccess:
         )
         request = Request(scope)
         path = scope["path"]
+        client = (scope.get("client") or ("",))[0]
+        # 本機連線維持原本行為；只有設定家用密碼後，來自其他裝置的連線才需登入。
+        remote_login = bool(self.password_hash) and client not in LOOPBACK_CLIENTS
+        scope.setdefault("state", {})["remote_login"] = remote_login
+        if (
+            allowed
+            and remote_login
+            and path not in LOGIN_PUBLIC
+            and not path.startswith("/static/")
+            and not check_token(self.password_hash, request.cookies.get(AUTH_COOKIE, ""))
+        ):
+            if path.startswith("/api/"):
+                response = JSONResponse({"code": "login_required", "message": "請重新登入。"}, 401)
+            else:
+                response = RedirectResponse("/login", 303)
+            return await response(scope, receive, send)
         if path.startswith("/api/"):
             allowed = allowed and secrets.compare_digest(
                 request.cookies.get("session", ""), self.session
@@ -74,7 +119,9 @@ class LocalAccess:
                     [
                         (b"cache-control", b"no-store"),
                         (b"x-content-type-options", b"nosniff"),
-                        (b"referrer-policy", b"no-referrer"),
+                        # no-referrer 會讓瀏覽器把同站表單的 Origin 送成 null，
+                        # 登入／登出因此被來源檢查擋下；same-origin 對其他網站仍不送來源。
+                        (b"referrer-policy", b"same-origin"),
                         (
                             b"content-security-policy",
                             b"default-src 'self'; frame-ancestors 'none'; "
@@ -90,6 +137,38 @@ class LocalAccess:
 def write_chunk(handle, digest, chunk):
     handle.write(chunk)
     digest.update(chunk)
+
+
+def login_page(message: str = "") -> str:
+    error = f'<p class="login-error" role="alert">{html.escape(message)}</p>' if message else ""
+    return f"""<!doctype html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>登入 · 會議逐字稿</title>
+  <meta name="color-scheme" content="light dark">
+  <script src="/static/theme.js"></script>
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+  <main class="login-main">
+    <form class="panel login-panel" method="post" action="/login">
+      <span class="brand-mark" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none"
+        stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path
+        d="M4 10v4m4-8v12m4-15v18m4-15v12m4-8v4"/></svg></span>
+      <h1>會議逐字稿</h1>
+      <p class="hint">這台電腦的逐字稿服務需要家用密碼。密碼請向家中的管理者索取。</p>
+      <label>家用密碼<input name="password" type="password"
+        autocomplete="current-password" required autofocus></label>
+      {error}
+      <button type="submit" class="start-button">登入</button>
+      <p class="hint">登入後 {TOKEN_DAYS} 天內不需再輸入。</p>
+    </form>
+  </main>
+</body>
+</html>
+"""
 
 
 async def read_json(request, limit):
@@ -109,6 +188,7 @@ def create_app(settings: Settings | None = None, manager: JobManager | None = No
     offline_mode()
     manager = manager or JobManager(settings)
     session, csrf = secrets.token_urlsafe(32), secrets.token_urlsafe(32)
+    limiter = LoginLimiter()
 
     @asynccontextmanager
     async def lifespan(app):
@@ -131,7 +211,7 @@ def create_app(settings: Settings | None = None, manager: JobManager | None = No
         return bool(server is not None and server.should_exit)
 
     app.state.manager = manager
-    app.add_middleware(LocalAccess, session=session, csrf=csrf, port=settings.port)
+    app.add_middleware(LocalAccess, session=session, csrf=csrf, settings=settings)
 
     @app.exception_handler(AppError)
     async def app_error(request, exc):
@@ -155,9 +235,51 @@ def create_app(settings: Settings | None = None, manager: JobManager | None = No
         response.set_cookie("session", session, httponly=True, samesite="strict")
         return response
 
+    @app.get("/login")
+    async def login_form():
+        if not settings.password_hash:
+            return RedirectResponse("/", 303)
+        return HTMLResponse(login_page())
+
+    @app.post("/login")
+    async def login(request: Request):
+        if not settings.password_hash:
+            return RedirectResponse("/", 303)
+        client = (request.client.host if request.client else "") or "unknown"
+        wait = limiter.wait_sec(client)
+        if wait:
+            return HTMLResponse(login_page(f"嘗試次數過多，請 {math.ceil(wait)} 秒後再試。"), 429)
+        body = bytearray()
+        async for chunk in request.stream():
+            body.extend(chunk)
+            if len(body) > 4096:
+                return HTMLResponse(login_page("輸入內容過長。"), 413)
+        password = parse_qs(body.decode("utf-8", "replace")).get("password", [""])[0]
+        if not await asyncio.to_thread(verify_password, password, settings.password_hash):
+            limiter.fail(client)
+            return HTMLResponse(login_page("密碼不正確。"), 401)
+        limiter.succeed(client)
+        response = RedirectResponse("/", 303)
+        response.set_cookie(
+            AUTH_COOKIE,
+            issue_token(settings.password_hash),
+            max_age=TOKEN_DAYS * 86400,
+            httponly=True,
+            # lax：從聊天軟體點連結開啟時仍帶登入狀態；寫入 API 另有 CSRF 權杖保護。
+            samesite="lax",
+        )
+        return response
+
+    @app.post("/logout")
+    async def logout():
+        response = RedirectResponse("/login" if settings.password_hash else "/", 303)
+        response.delete_cookie(AUTH_COOKIE)
+        return response
+
     @app.get("/api/session")
-    async def bootstrap():
+    async def bootstrap(request: Request):
         return {
+            "can_logout": bool(getattr(request.state, "remote_login", False)),
             "csrf": csrf,
             "max_upload_bytes": settings.max_upload_bytes,
             "max_duration_sec": settings.effective_max_duration_sec,
@@ -414,18 +536,21 @@ def main():
     import uvicorn
 
     settings = Settings()
+    lan = load_lan_settings(settings.root)
+    if lan:
+        settings = dataclasses.replace(settings, **lan)
     sock = socket.socket()
     try:
-        sock.bind(("127.0.0.1", settings.port))
+        sock.bind((settings.host, settings.port))
         sock.listen(128)
     except OSError:
         sock.close()
-        raise SystemExit("8000 埠已被占用，請關閉衝突服務後再啟動。") from None
+        raise SystemExit(f"{settings.port} 埠已被占用，請關閉衝突服務後再啟動。") from None
     app = create_app(settings)
     server = app.state.server = uvicorn.Server(
         uvicorn.Config(
             app,
-            host="127.0.0.1",
+            host=settings.host,
             port=settings.port,
             log_level="warning",
             access_log=False,
@@ -441,7 +566,12 @@ def main():
 
     threading.Thread(target=open_when_ready, daemon=True).start()
     try:
-        print("本機逐字稿工具：http://127.0.0.1:8000　停止服務請按 Ctrl+C。")
+        print(f"本機逐字稿工具：http://127.0.0.1:{settings.port}　停止服務請按 Ctrl+C。")
+        if settings.lan:
+            print("已開放家用區網連線（其他裝置需輸入家用密碼），可使用：")
+            for name in local_addresses() + list(settings.allowed_hosts):
+                print(f"  http://{name}:{settings.port}")
+            print("首次啟動時 Windows 防火牆會詢問，請只允許「私人網路」。")
         server.run(sockets=[sock])
     except KeyboardInterrupt:
         # Python 3.10 的 Uvicorn 相容層會在正常關機後重新拋出 SIGINT。
