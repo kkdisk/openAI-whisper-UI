@@ -318,3 +318,13 @@ def test_transcriber_resume_rejects_different_duration(tmp_path, monkeypatch):
     with pytest.raises(AppError) as info:
         run_resume(tmp_path, resume)
     assert info.value.code == "source_mismatch"
+
+
+def test_continue_rejects_cantonese_on_unsupported_model(tmp_path):
+    """粵語原任務改用不支援 yue 的模型續跑時，要在送出時拒絕，不能等到推論才失敗。"""
+    manager = make(tmp_path)
+    job_id = partial_job(manager, language="yue", model="large-v3-turbo")
+    with pytest.raises(AppError) as info:
+        manager.continue_job(job_id, ContinueRequest(expected_bytes=3, model="small"))
+    assert info.value.code == "language_unsupported"
+    assert manager.get(job_id).continuations == []

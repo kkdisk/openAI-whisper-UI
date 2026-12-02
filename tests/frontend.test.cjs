@@ -5,22 +5,25 @@ const fs = require("node:fs");
 const vm = require("node:vm");
 const path = require("node:path");
 
-function setup({stored=null,blocked=false,css=undefined}={}){
+function setup({stored=null,blocked=false,css=undefined,lang=undefined}={}){
   const elements = new Map();
   const values = new Map(stored===null?[]:[["local-transcript.workspace-cleared",stored]]);
   const node = () => ({disabled:false,dataset:{},children:[],replaceChildren(...items){this.children=items;},append(...items){this.children.push(...items);},insertBefore(item,next){this.children.splice(this.children.indexOf(next),0,item);},setAttribute(){},removeAttribute(){},focus(){this.focused=true;}});
   const exports = [{format:"md"},{format:"txt"},{format:"txt",variant:"raw"},{format:"srt"}].map(dataset=>Object.assign(node(),{dataset}));
   const document = {
+    documentElement:{lang:"zh-Hant"},
     getElementById(id){if(!elements.has(id))elements.set(id,node());return elements.get(id);},
-    querySelectorAll(){return exports;},
+    querySelectorAll(sel){return sel==="[data-format]"?exports:[];},
     createElement:node,
   };
   // Bootstrap remains pending; tests drive the actual UI functions with controlled responses.
-  const context = vm.createContext({document, CSS:css, fetch:()=>new Promise(()=>{}), setTimeout, clearTimeout, setInterval:()=>0});
+  const context = vm.createContext({document, CSS:css, Intl, fetch:()=>new Promise(()=>{}), setTimeout, clearTimeout, setInterval:()=>0});
   Object.defineProperty(context,"sessionStorage",{get(){
     if(blocked)throw new Error("storage blocked");
     return {getItem:key=>values.get(key)??null,setItem:(key,value)=>values.set(key,value),removeItem:key=>values.delete(key)};
   }});
+  vm.runInContext(fs.readFileSync(path.join(__dirname,"../app/static/i18n.js"),"utf8"),context);
+  if(lang)context.I18N.setLang(lang,{persist:false});
   vm.runInContext(fs.readFileSync(path.join(__dirname,"../app/static/app.js"),"utf8"),context);
   const evaluate = code => vm.runInContext(code,context);
   return {elements, evaluate, context, values, exports};
@@ -906,4 +909,97 @@ test("adoptCutCheck aborts if editor becomes busy while waiting for confirmation
     pending;
   `);
   assert.equal(evaluate("posted"),0);
+});
+
+test("English UI switches dynamic labels, translates error codes and exports with lang=en",async()=>{
+  const {evaluate,elements,exports,context}=setup({lang:"en"});
+  await seedEditor(evaluate,"completed");
+  assert.equal(elements.get("status").textContent,"Completed");
+  assert.match(elements.get("saveStatus").textContent,/Edits saved locally/);
+
+  const urls=[];
+  context.fetch=async path=>{urls.push(path);return {ok:false,json:async()=>({code:"invalid_export",message:"中文錯誤"})};};
+  await exports[0].onclick();
+  assert.match(urls[0],/\/export\?format=md&variant=display&lang=en$/);
+  assert.equal(elements.get("message").textContent,"Unsupported export format.");
+
+  evaluate(`I18N.setLang("zh-Hant",{persist:false});`);
+  assert.equal(elements.get("status").textContent,"已完成");
+  assert.match(elements.get("saveStatus").textContent,/修訂已儲存於本機/);
+});
+
+test("selecting a non-Chinese language turns off traditional conversion and warns on breeze-asr-25",()=>{
+  const {evaluate,elements}=setup();
+  evaluate(`cpuSlowModels=new Set(["breeze-asr-25"]);$("traditional").checked=true;$("device").value="cuda";$("model").value="breeze-asr-25";`);
+  evaluate(`$("language").value="ja";$("language").onchange();`);
+  assert.equal(elements.get("traditional").checked,false);
+  assert.match(elements.get("modelWarning").textContent,/breeze-asr-25/);
+  evaluate(`$("language").value="zh";$("language").onchange();`);
+  assert.equal(elements.get("traditional").checked,true);
+  assert.equal(elements.get("modelWarning").textContent,"");
+});
+
+test("switching language while a job loads keeps the load alive and only retranslates the idle view",async()=>{
+  const {evaluate,elements}=setup();
+  assert.equal(elements.get("status").textContent,"選擇檔案，開始第一份會議逐字稿。");
+  evaluate(`I18N.setLang("en",{persist:false});`);
+  assert.equal(elements.get("status").textContent,evaluate(`tr("status.idle")`));
+  assert.notEqual(elements.get("status").textContent,"選擇檔案，開始第一份會議逐字稿。");
+  evaluate(`I18N.setLang("zh-Hant",{persist:false});`);
+  await evaluate(`
+    var release;
+    EventSource=class{addEventListener(){}close(){}};
+    api=async path=>{
+      if(path==="/api/jobs/B")return new Promise(resolve=>{release=resolve;});
+      if(path.endsWith("/revisions"))return {version:0,rows:[]};
+      if(path.includes("/segments?"))return [];
+      return {items:[],total:0,active_id:null};
+    };
+    var loading=selectJob("B");
+  `);
+  const before=evaluate("generation");
+  evaluate(`I18N.setLang("en",{persist:false});`);
+  assert.equal(evaluate("generation"),before,"切換語言不可讓載入中的任務失效");
+  await evaluate(`release({job_id:"B",status:"completed",request:{title:"Loaded B"},duration_sec:1,last_position_sec:1,elapsed_sec:1,warnings:[]});loading`);
+  assert.equal(evaluate("selected?.job_id"),"B");
+  assert.equal(elements.get("jobTitle").textContent,"Loaded B");
+  assert.equal(elements.get("status").textContent,"Completed");
+});
+
+test("English remaining-time text reads naturally for every estimate state",()=>{
+  const {evaluate,elements}=setup({lang:"en"});
+  const show=extra=>evaluate(`showMeta({job_id:"A",status:"transcribing",request:{title:"A"},duration_sec:8000,last_position_sec:2200,elapsed_sec:600,warnings:[],...${JSON.stringify(extra)}});`);
+  show({execution_state:"running",active_elapsed_sec:600,continuations:[{from_sec:2000}]});
+  assert.match(elements.get("timing").textContent,/ · ~04:50:00 left$/);
+  show({execution_state:"paused",control_seq:1});
+  assert.doesNotMatch(elements.get("timing").textContent,/(paused|estimating…) left/);
+});
+
+test("Cantonese is offered only with large-v3-turbo and falls back to Chinese with a notice",()=>{
+  const {evaluate,elements}=setup();
+  evaluate(`yueModels=new Set(["large-v3-turbo"]);$("model").value="small";updateModelWarning();`);
+  assert.equal(elements.get("langYue").disabled,true);
+  evaluate(`$("model").value="large-v3-turbo";$("model").onchange();`);
+  assert.equal(elements.get("langYue").disabled,false);
+  evaluate(`$("language").value="yue";$("language").onchange();$("model").value="small";$("model").onchange();`);
+  assert.equal(elements.get("language").value,"zh");
+  assert.equal(elements.get("traditional").checked,true);
+  assert.match(elements.get("modelWarning").textContent,/粵語需使用 large-v3-turbo/);
+  evaluate(`$("language").value="en";$("language").onchange();`);
+  assert.equal(elements.get("modelWarning").textContent,"");
+});
+
+test("less common languages stay folded until expanded; folding back resets to Chinese",()=>{
+  const {evaluate,elements}=setup();
+  assert.equal(elements.get("moreLanguagesToggle").textContent,"顯示更多語言");
+  elements.get("moreLanguagesToggle").onclick();
+  assert.equal(elements.get("moreLanguages").hidden,false);
+  assert.equal(elements.get("moreLanguages").disabled,false);
+  assert.equal(elements.get("moreLanguagesToggle").textContent,"收合其他語言");
+  evaluate(`$("language").value="fr";$("language").onchange();`);
+  elements.get("moreLanguagesToggle").onclick();
+  assert.equal(elements.get("moreLanguages").hidden,true);
+  assert.equal(elements.get("language").value,"zh");
+  evaluate(`I18N.setLang("en",{persist:false});`);
+  assert.equal(elements.get("moreLanguagesToggle").textContent,"Show more languages");
 });

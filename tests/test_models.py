@@ -51,5 +51,6 @@ def test_breeze_is_listed_and_flagged_cpu_slow(tmp_path):
     assert rows["breeze-asr-25"]["cpu_slow"] is True
     assert not rows["breeze-asr-25"]["ready"]
     assert not any(row["cpu_slow"] for name, row in rows.items() if name != "breeze-asr-25")
+    assert [name for name, row in rows.items() if row["yue"]] == ["large-v3-turbo"]
     request = JobRequest(source_name="test.mp4", expected_bytes=1, model="breeze-asr-25")
     assert request.model == "breeze-asr-25"

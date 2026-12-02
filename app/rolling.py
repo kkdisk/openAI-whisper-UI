@@ -303,12 +303,12 @@ def context_prompt(
 
 
 class LanguageLock:
-    """auto 在第一個有效語音量達門檻的區塊才鎖定；zh／en 固定，mixed 逐窗偵測。"""
+    """auto 在第一個有效語音量達門檻的區塊才鎖定；mixed 逐窗偵測；其餘固定為指定語言。"""
 
     def __init__(self, language: str, min_speech_sec: float = LANGUAGE_LOCK_MIN_SPEECH_SEC):
         self.mode = language
         self.min_speech_sec = min_speech_sec
-        self.locked: str | None = language if language in {"zh", "en"} else None
+        self.locked: str | None = None if language in {"auto", "mixed"} else language
 
     @property
     def language(self) -> str | None:

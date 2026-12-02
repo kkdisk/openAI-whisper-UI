@@ -400,6 +400,11 @@ def test_mixed_language_settings_persist_and_export(client):
     assert request.language == "mixed" and request.condition_on_previous_text is False
     exported = c.get(f"/api/jobs/{job_id}/export?format=md").text
     assert "語言：mixed" in exported and "參考前文：關閉" in exported
+    exported_en = c.get(f"/api/jobs/{job_id}/export?format=md&lang=en").text
+    assert "# Meeting Summary Source" in exported_en
+    assert "Language: mixed; conversion:" in exported_en
+    assert "Previous context: off" in exported_en
+    assert "## Instructions" in exported_en
 
 
 def test_security_headers_and_static_cache_policy(client):
@@ -420,3 +425,13 @@ def test_security_headers_and_static_cache_policy(client):
     static_res = c.get("/static/style.css")
     assert static_res.status_code == 200
     assert static_res.headers["cache-control"] == "no-cache"
+
+
+def test_cantonese_requires_large_v3_turbo(client):
+    """只有 large-v3 系列 tokenizer 有 <|yue|>，其他模型建立粵語任務要直接拒絕。"""
+    c, manager = client
+    response = new(c, language="yue")
+    assert response.status_code == 422
+    assert response.json()["code"] == "language_unsupported"
+    assert manager.active is None
+    assert new(c, language="yue", model="large-v3-turbo").status_code == 201

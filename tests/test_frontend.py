@@ -15,6 +15,7 @@ def test_frontend_task_tracking():
         [
             node,
             "--test",
+            str(Path(__file__).with_name("i18n.test.cjs")),
             str(Path(__file__).with_name("frontend.test.cjs")),
             str(Path(__file__).with_name("theme.test.cjs")),
         ],
@@ -50,6 +51,9 @@ def test_modern_html_primitives_and_accessibility():
     assert '<dialog id="confirmDialog"' in html
     assert 'popover="auto"' in html
     assert 'role="region"' in html
+    assert 'id="uiLang"' in html
+    assert '<option value="ja"' in html
+    assert '<option value="ko"' in html
 
 
 def test_static_js_avoids_trusted_types_sinks():

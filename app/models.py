@@ -4,7 +4,7 @@ import json
 import os
 from pathlib import Path
 
-from app.config import CPU_SLOW_MODELS, MODEL_REPOS, TRANSCRIPTION_MODELS, Settings
+from app.config import CPU_SLOW_MODELS, MODEL_REPOS, TRANSCRIPTION_MODELS, YUE_MODELS, Settings
 from app.schemas import AppError
 
 
@@ -44,7 +44,7 @@ def model_path(settings: Settings, name: str, require_ready: bool = True) -> Pat
 def list_models(settings: Settings) -> list[dict]:
     rows = []
     for name in TRANSCRIPTION_MODELS:
-        row = {"name": name, "cpu_slow": name in CPU_SLOW_MODELS}
+        row = {"name": name, "cpu_slow": name in CPU_SLOW_MODELS, "yue": name in YUE_MODELS}
         try:
             model_path(settings, name)
             rows.append({**row, "ready": True, "message": "已準備"})

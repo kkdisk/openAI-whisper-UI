@@ -13,7 +13,7 @@ import traceback
 from pathlib import Path
 from uuid import uuid4
 
-from app.config import Settings
+from app.config import Settings, model_supports_language
 from app.devices import CUDA_ERRORS
 from app.formatter import CONVERSION
 from app.models import model_path
@@ -34,6 +34,11 @@ from app.schemas import (
 )
 from app.storage import atomic_write_bytes, atomic_write_text, preserve_copy, preserve_corrupt
 from app.transcriber import transcribe
+
+
+def check_language(request: JobRequest) -> None:
+    if not model_supports_language(request.model, request.language):
+        raise AppError("language_unsupported", "粵語需使用 large-v3-turbo 模型。", 422)
 
 
 class JobManager:
@@ -236,6 +241,7 @@ class JobManager:
                 raise AppError("size_limit", "檔案超過上傳上限。", 413)
             if Path(request.source_name).suffix.lower() not in {".mp4", ".mp3", ".wav", ".m4a"}:
                 raise AppError("unsupported_file", "請選擇 MP4、MP3、WAV 或 M4A。")
+            check_language(request)
             if self.check_model:
                 model_path(self.settings, request.model)
             self.check_capacity(request.expected_bytes)
@@ -269,6 +275,7 @@ class JobManager:
                 raise AppError("source_mismatch", "檔案大小與原任務不同，請選擇同一個原始檔。", 409)
             overrides = body.model_dump(exclude={"expected_bytes"}, exclude_none=True)
             request = meta.request.model_copy(update=overrides)
+            check_language(request)
             if self.check_model:
                 model_path(self.settings, request.model)
             self.check_capacity(request.expected_bytes)

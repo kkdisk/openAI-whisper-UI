@@ -8,6 +8,10 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from app.config import ModelName
 
+TranscriptionLanguage = Literal[
+    "zh", "en", "ja", "ko", "yue", "fr", "de", "es", "vi", "th", "auto", "mixed"
+]
+
 
 def now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
@@ -51,7 +55,7 @@ class JobRequest(BaseModel):
     device: Literal["auto", "cpu", "cuda"] = "cpu"
     compute_type: Literal["auto", "int8_float16", "float16"] = "auto"
     device_index: int = Field(default=0, ge=0, le=31, strict=True)
-    language: Literal["zh", "auto", "en", "mixed"] = "zh"
+    language: TranscriptionLanguage = "zh"
     condition_on_previous_text: bool = True
     cpu_threads: Literal[4, 6, 8] = 4
     traditional: bool = True

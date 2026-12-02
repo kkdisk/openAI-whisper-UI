@@ -73,11 +73,19 @@ def test_prompt_limit_before_decode(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize(
-    ("language", "expected_language", "multilingual"),
-    [("zh", "zh", False), ("en", "en", False), ("auto", None, False), ("mixed", None, True)],
+    ("language", "expected_language", "multilingual", "has_zh_prefix"),
+    [
+        ("zh", "zh", False, True),
+        ("yue", "yue", False, True),
+        ("en", "en", False, False),
+        ("ja", "ja", False, False),
+        ("ko", "ko", False, False),
+        ("auto", None, False, True),
+        ("mixed", None, True, True),
+    ],
 )
 def test_language_and_context_reach_engine(
-    tmp_path, monkeypatch, language, expected_language, multilingual
+    tmp_path, monkeypatch, language, expected_language, multilingual, has_zh_prefix
 ):
     from types import SimpleNamespace
 
@@ -128,8 +136,24 @@ def test_language_and_context_reach_engine(
     assert calls[0]["multilingual"] is multilingual
     assert calls[0]["condition_on_previous_text"] is False
     assert calls[0]["initial_prompt"].endswith("GLT-123")
+    if has_zh_prefix:
+        assert "這是一場中文為主、包含英文專有名詞的會議。" in calls[0]["initial_prompt"]
+    else:
+        assert calls[0]["initial_prompt"] == "GLT-123"
     assert next(data for kind, data in events if kind == "segment")["raw_text"] == "API GLT-123"
     assert control.checkpoints == 2  # 包含最後一次取值／StopIteration 前的閘門。
+
+
+def test_non_chinese_prompt_omits_chinese_prefix_when_terms_empty():
+    # 空字串仍會被編碼成空白 token，沒有提示時必須是 None。
+    for lang in ("en", "ja", "ko", "fr"):
+        request = JobRequest(source_name="meeting.wav", expected_bytes=3, language=lang)
+        assert transcription_options(request)["initial_prompt"] is None
+    # 自動偵測與多語交替多用於中文為主的會議，保留中文引導句。
+    for lang in ("zh", "yue", "auto", "mixed"):
+        request = JobRequest(source_name="meeting.wav", expected_bytes=3, language=lang)
+        prompt = transcription_options(request)["initial_prompt"]
+        assert prompt == "這是一場中文為主、包含英文專有名詞的會議。"
 
 
 def test_legacy_request_keeps_previous_defaults():

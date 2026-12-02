@@ -25,6 +25,12 @@ MODEL_REPOS = {
 
 # 參數量大、CPU 推論極慢的模型；前端選用時提示改用 GPU。
 CPU_SLOW_MODELS = ("breeze-asr-25",)
+# 只有 large-v3 系列的 tokenizer 含 <|yue|>；其他模型指定粵語會在推論時失敗。
+YUE_MODELS = ("large-v3-turbo",)
+
+
+def model_supports_language(model: str, language: str) -> bool:
+    return language != "yue" or model in YUE_MODELS
 
 
 def _segmentation_default() -> str:

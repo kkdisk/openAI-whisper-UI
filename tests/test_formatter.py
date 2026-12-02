@@ -162,3 +162,59 @@ def test_safe_names(name):
     result = safe_name(name)
     assert not any(char in result for char in "/\\<>:")
     assert result and result.split(".")[0].upper() not in {"CON", "LPT1"}
+
+
+def test_export_english_localization():
+    from app.schemas import Continuation
+
+    meta = rolling_meta(["timestamp_adjusted@12:t=598.5-605.0"])
+    meta = meta.model_copy(
+        update={
+            "request": JobRequest(
+                source_name="sync.mp4",
+                expected_bytes=1,
+                language="ja",
+                title="Weekly Sync",
+                participants="Alice, Bob",
+                terms="API",
+            ),
+            "continuations": [
+                Continuation(
+                    from_sec=60.0,
+                    first_segment_id=2,
+                    model="small",
+                    device="cpu",
+                    cpu_threads=4,
+                    previous_status="paused",
+                    source_check="sha256",
+                )
+            ],
+            "status": Status.COMPLETED,
+        }
+    )
+    rows = [
+        TranscriptSegment(segment_id=1, start_sec=0, end_sec=3, raw_text="Hello", text="Hello"),
+        TranscriptSegment(
+            segment_id=2,
+            start_sec=float("nan"),
+            end_sec=float("nan"),
+            raw_text="Note",
+            text="Note",
+        ),
+    ]
+    md = export(meta, rows, "md", lang="en")
+    assert "# Meeting Summary Source" in md
+    assert "Meeting: Weekly Sync" in md
+    assert "Participants: Alice, Bob" in md
+    assert "Language: ja; conversion: s2t" in md
+    assert "Segmentation: rolling, ~600s per block, 3 cuts" in md
+    assert "Continuation 1: from 00:01:00 (segment 2+)" in md
+    assert "[Time unset] Note" in md
+    assert "## Instructions" in md
+    assert "Summarize key discussion points" in md
+    assert safe_name("CON", lang="en") == "meeting_CON"
+
+    txt = export(meta, rows, "txt", lang="en")
+    assert "Meeting: Weekly Sync" in txt
+    assert "[00:00:00] Hello" in txt
+    assert "[Time unset] Note" in txt

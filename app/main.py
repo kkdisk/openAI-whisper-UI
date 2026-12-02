@@ -146,38 +146,79 @@ def write_chunk(handle, digest, chunk):
     digest.update(chunk)
 
 
-def login_page(message: str = "") -> str:
+def request_lang(request: Request) -> str:
+    cookie_lang = request.cookies.get("ui_lang", "").lower()
+    if cookie_lang.startswith("en"):
+        return "en"
+    if cookie_lang.startswith("zh"):
+        return "zh-Hant"
+    accept = request.headers.get("accept-language", "").lower()
+    for part in accept.split(","):
+        tag = part.split(";")[0].strip()
+        if tag.startswith("en"):
+            return "en"
+        if tag.startswith("zh"):
+            return "zh-Hant"
+    return "zh-Hant"
+
+
+def login_page(message: str = "", lang: str = "zh-Hant") -> str:
+    en = lang == "en"
     error = f'<p class="login-error" role="alert">{html.escape(message)}</p>' if message else ""
+    title = "Sign in · Meeting Transcript" if en else "登入 · 會議逐字稿"
+    heading = "Meeting Transcript" if en else "會議逐字稿"
+    hint = (
+        "This host requires a family password for home-network access. Ask the host administrator."
+        if en
+        else "這台電腦的逐字稿服務需要家用密碼。密碼請向家中的管理者索取。"
+    )
+    pw_label = "Family password" if en else "家用密碼"
+    show_label = "Show" if en else "顯示"
+    show_aria = "Show password" if en else "顯示密碼"
+    submit_label = "Sign in" if en else "登入"
+    remember = (
+        f"Stay signed in for {TOKEN_DAYS} days." if en else f"登入後 {TOKEN_DAYS} 天內不需再輸入。"
+    )
+    lang_label = "Interface language" if en else "介面語言"
+    zh_selected = "" if en else " selected"
+    en_selected = " selected" if en else ""
     return f"""<!doctype html>
-<html lang="zh-Hant">
+<html lang="{lang}">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>登入 · 會議逐字稿</title>
+  <title data-i18n="login.pageTitle">{title}</title>
   <meta name="color-scheme" content="light dark">
   <meta name="text-scale" content="scale">
   <script src="/static/theme.js"></script>
+  <script src="/static/i18n.js"></script>
   <link rel="stylesheet" href="/static/style.css">
   <script src="/static/login.js" defer></script>
 </head>
 <body>
   <main class="login-main">
     <form class="panel login-panel" method="post" action="/login">
-      <span class="brand-mark" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none"
-        stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path
-        d="M4 10v4m4-8v12m4-15v18m4-15v12m4-8v4"/></svg></span>
-      <h1>會議逐字稿</h1>
-      <p class="hint">這台電腦的逐字稿服務需要家用密碼。密碼請向家中的管理者索取。</p>
-      <label for="password">家用密碼</label>
+      <div class="login-head">
+        <span class="brand-mark" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none"
+          stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path
+          d="M4 10v4m4-8v12m4-15v18m4-15v12m4-8v4"/></svg></span>
+        <label class="lang-control" for="uiLang"><span class="sr-only"
+          data-i18n="ui.language">{lang_label}</span><select id="uiLang">
+          <option value="zh-Hant"{zh_selected}>繁體中文</option>
+          <option value="en"{en_selected}>English</option></select></label>
+      </div>
+      <h1 data-i18n="login.heading">{heading}</h1>
+      <p class="hint" data-i18n="login.hint">{hint}</p>
+      <label for="password" data-i18n="login.passwordLabel">{pw_label}</label>
       <div class="password-field">
         <input id="password" name="password" type="password"
           autocomplete="current-password" required autofocus>
         <button id="togglePassword" type="button" class="secondary password-toggle"
-          aria-pressed="false" aria-label="顯示密碼">顯示</button>
+          aria-pressed="false" aria-label="{show_aria}">{show_label}</button>
       </div>
       {error}
-      <button type="submit" class="start-button">登入</button>
-      <p class="hint">登入後 {TOKEN_DAYS} 天內不需再輸入。</p>
+      <button type="submit" class="start-button" data-i18n="login.submit">{submit_label}</button>
+      <p class="hint" data-i18n="login.remember">{remember}</p>
     </form>
   </main>
 </body>
@@ -250,28 +291,36 @@ def create_app(settings: Settings | None = None, manager: JobManager | None = No
         return response
 
     @app.get("/login")
-    async def login_form():
+    async def login_form(request: Request):
         if not settings.password_hash:
             return RedirectResponse("/", 303)
-        return HTMLResponse(login_page())
+        return HTMLResponse(login_page(lang=request_lang(request)))
 
     @app.post("/login")
     async def login(request: Request):
         if not settings.password_hash:
             return RedirectResponse("/", 303)
+        lang = request_lang(request)
         client = (request.client.host if request.client else "") or "unknown"
         wait = limiter.wait_sec(client)
         if wait:
-            return HTMLResponse(login_page(f"嘗試次數過多，請 {math.ceil(wait)} 秒後再試。"), 429)
+            msg = (
+                f"Too many attempts. Try again in {math.ceil(wait)}s."
+                if lang == "en"
+                else f"嘗試次數過多，請 {math.ceil(wait)} 秒後再試。"
+            )
+            return HTMLResponse(login_page(msg, lang=lang), 429)
         body = bytearray()
         async for chunk in request.stream():
             body.extend(chunk)
             if len(body) > 4096:
-                return HTMLResponse(login_page("輸入內容過長。"), 413)
+                msg = "Input is too long." if lang == "en" else "輸入內容過長。"
+                return HTMLResponse(login_page(msg, lang=lang), 413)
         password = parse_qs(body.decode("utf-8", "replace")).get("password", [""])[0]
         if not await asyncio.to_thread(verify_password, password, settings.password_hash):
             limiter.fail(client)
-            return HTMLResponse(login_page("密碼不正確。"), 401)
+            msg = "Incorrect password." if lang == "en" else "密碼不正確。"
+            return HTMLResponse(login_page(msg, lang=lang), 401)
         limiter.succeed(client)
         response = RedirectResponse("/", 303)
         response.set_cookie(
@@ -475,7 +524,9 @@ def create_app(settings: Settings | None = None, manager: JobManager | None = No
         return Response(status_code=204)
 
     @app.get("/api/jobs/{job_id}/export")
-    async def download(job_id: str, format: str = "txt", variant: str = "display"):
+    async def download(
+        job_id: str, format: str = "txt", variant: str = "display", lang: str = "zh-Hant"
+    ):
         if variant not in {"display", "raw"}:
             raise AppError("invalid_variant", "不支援的文字版本。")
         with manager.lock:
@@ -483,8 +534,8 @@ def create_app(settings: Settings | None = None, manager: JobManager | None = No
             rows = list(manager.segments[job_id])
             if variant != "raw":
                 rows = revised_segments(rows, read_revisions(manager.directory(job_id)))
-        text = await asyncio.to_thread(export, meta, rows, format, variant == "raw")
-        name = quote(export_name(meta, format, variant == "raw"))
+        text = await asyncio.to_thread(export, meta, rows, format, variant == "raw", lang)
+        name = quote(export_name(meta, format, variant == "raw", lang))
         return Response(
             text.encode("utf-8"),
             media_type="text/plain; charset=utf-8",

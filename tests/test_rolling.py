@@ -377,10 +377,11 @@ def test_context_prompt_limits():
     assert context_prompt(huge, "末尾", fake_encode) == fake_encode(" " + huge)
 
 
-@pytest.mark.parametrize("fixed", ["zh", "en"])
+@pytest.mark.parametrize("fixed", ["zh", "en", "ja", "ko", "yue", "fr", "de", "es", "vi", "th"])
 def test_language_fixed(fixed):
     lock = LanguageLock(fixed)
-    lock.observe("ja", 100)
+    assert lock.language == fixed
+    lock.observe("ja" if fixed != "ja" else "en", 100)
     assert lock.language == fixed
 
 

@@ -12,13 +12,23 @@ from app.formatter import convert_text
 from app.models import model_path, offline_mode
 from app.schemas import AppError, JobRequest, TranscriptSegment
 
+# 中文引導句（繁體）同時引導模型輸出繁體；自動偵測與多語交替多用於中文為主的會議，一併保留。
+CHINESE_PROMPT_LANGUAGES = {"zh", "yue", "auto", "mixed"}
+
 
 def transcription_options(request: JobRequest) -> dict:
+    terms = request.terms.strip()
+    prompt = (
+        f"這是一場中文為主、包含英文專有名詞的會議。 {terms}".strip()
+        if request.language in CHINESE_PROMPT_LANGUAGES
+        else terms
+    )
     return {
         "language": None if request.language in {"auto", "mixed"} else request.language,
         "task": "transcribe",
         "beam_size": 5,
-        "initial_prompt": "這是一場中文為主、包含英文專有名詞的會議。 " + request.terms.strip(),
+        # 空字串仍會被 faster-whisper 編碼成一個空白 token，沒有提示時傳 None。
+        "initial_prompt": prompt or None,
         "vad_filter": True,
         "multilingual": request.language == "mixed",
         "condition_on_previous_text": request.condition_on_previous_text,
@@ -137,10 +147,11 @@ def _transcribe(path, request, settings, emit, cancelled, selection, resume=None
                 "fallback_reason": selection.fallback_reason,
             },
         )
-    prompt = options["initial_prompt"]
-    tokens = model.hf_tokenizer.encode(" " + prompt.strip()).ids
-    if len(tokens) > settings.prompt_tokens:
-        raise AppError("prompt_limit", "專有名詞提示過長，請縮短至完整提示 200 tokens 以內。")
+    prompt = options["initial_prompt"] or ""
+    if prompt:
+        tokens = model.hf_tokenizer.encode(" " + prompt).ids
+        if len(tokens) > settings.prompt_tokens:
+            raise AppError("prompt_limit", "專有名詞提示過長，請縮短至完整提示 200 tokens 以內。")
     emit("status", {"status": "decoding"})
     if settings.segmentation == "rolling":
         _transcribe_rolling(model, directory, path, request, settings, emit, cancelled, resume)
@@ -230,7 +241,7 @@ def _transcribe_rolling(model, directory, path, request, settings, emit, cancell
     )
 
     options = transcription_options(request)
-    base_prompt = options["initial_prompt"]
+    base_prompt = options["initial_prompt"] or ""
     encode = token_encoder(model)
     start_sec = float(resume["from_sec"]) if resume else 0.0
     next_id = int(resume["first_segment_id"]) if resume else 1
@@ -404,7 +415,7 @@ def check_cut(
     opts = {
         **options,
         "language": language,
-        "initial_prompt": base_prompt,
+        "initial_prompt": base_prompt or None,
         "condition_on_previous_text": False,
     }
     segments, _ = model.transcribe(window, **opts)
