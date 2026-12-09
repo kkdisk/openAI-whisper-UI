@@ -501,6 +501,7 @@ Git 初始化時，本機 main 追蹤 `https://github.com/kkdisk/openAI-whisper-
 - 切點來源：本機 turbo CPU 任務 `defd883f…`（rolling 600 秒，跑到約 1:27:27 取消，9 個切點）。
 - 片段：`scripts/benchmark_cuts.py` 為每個切點裁出 200 秒，以 `block_sec=120`、搜尋視窗 30 秒重跑；搜尋視窗與原執行相同，9 段的切點都重現在原位置。片段樣本直接取自正式解碼流程。
 - 參考稿：同一錄音以 Breeze-ASR-25 在 GPU 上的 rolling 結果（v0.7.x，無 B／C）。
+  - 2026-12-09 補註：下載資料夾中同名的 `20261201_PM會議.m4a.md` 已在 2026-12-02 11:56 被 turbo 任務的匯出覆蓋，檔頭為 large-v3-turbo／CPU。Breeze 參考稿現在只剩 `temp/cuts-20261201/manifest.json` 每段切點附近的片段，不要再拿下載資料夾的檔案當 Breeze 參考稿。
 - 模型：large-v3-turbo，CPU INT8，8 執行緒，語言 zh，參考前文開啟，C 的範圍 15 秒。
 - 每組各跑一次；**沒有回聽原音**，判讀依 Breeze 參考稿與兩組輸出對照。這台機器 CPU 耗時波動大，同類片段從 144 秒到 659 秒都有。
 

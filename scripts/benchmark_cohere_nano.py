@@ -87,7 +87,7 @@ def run_turbo(audio, options, threads):
     return text, {"load_sec": loaded - started, "total_sec": finished - started}
 
 
-def run_nano(crispasr, model, wav, output_base, threads, language):
+def run_nano(crispasr, model, wav, output_base, threads, language, mode):
     command = [
         str(crispasr),
         "-m", str(model),
@@ -97,6 +97,7 @@ def run_nano(crispasr, model, wav, output_base, threads, language):
         "-otxt",
         "-of", str(output_base),
         "-np",
+        "--transcript-mode", mode,
     ]  # fmt: skip
     started = time.perf_counter()
     completed = subprocess.run(command, capture_output=True, text=True, encoding="utf-8",
@@ -131,6 +132,13 @@ def main():
     parser.add_argument(
         "--engines", nargs="+", choices=("turbo", "nano"), default=["turbo", "nano"]
     )
+    parser.add_argument("--terms", default="", help="turbo 的術語提示（同 UI）；Nano 不支援")
+    parser.add_argument(
+        "--nano-mode",
+        choices=("verbatim", "clean"),
+        default="verbatim",
+        help="Nano 逐字（保留語助詞與重複）或 clean（去除語助詞）",
+    )
     parser.add_argument(
         "--turbo-language",
         choices=("zh", "mixed", "auto"),
@@ -161,7 +169,12 @@ def main():
     reference = args.reference.read_text("utf-8") if args.reference else None
 
     options = transcription_options(
-        JobRequest(source_name=args.audio.name, expected_bytes=1, language=args.turbo_language)
+        JobRequest(
+            source_name=args.audio.name,
+            expected_bytes=1,
+            language=args.turbo_language,
+            terms=args.terms,
+        )
     )
     manifest = {
         "audio": args.audio.name,
@@ -184,6 +197,7 @@ def main():
             "crispasr": str(args.crispasr),
             "model_file": args.nano_model.name,
             "language": "zh",
+            "transcript_mode": args.nano_mode,
         },
         "notice": (
             "total_sec 含模型載入；RTFx = 音訊長度 ÷ total_sec。"
@@ -204,7 +218,7 @@ def main():
             else:
                 text, timing = run_nano(
                     args.crispasr, args.nano_model, wav,
-                    args.output / f"nano-run{run}", args.threads, "zh",
+                    args.output / f"nano-run{run}", args.threads, "zh", args.nano_mode,
                 )  # fmt: skip
             timings.append(timing)
             print(f"{engine} run {run}: {timing['total_sec']:.1f}s", flush=True)
