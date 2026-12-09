@@ -131,6 +131,12 @@ def main():
     parser.add_argument(
         "--engines", nargs="+", choices=("turbo", "nano"), default=["turbo", "nano"]
     )
+    parser.add_argument(
+        "--turbo-language",
+        choices=("zh", "mixed", "auto"),
+        default="zh",
+        help="與 UI 語言選項相同；中英混合會議可用 mixed（Nano 固定 zh）",
+    )
     args = parser.parse_args()
     for path, label in ((args.audio, "音訊"), (args.crispasr, "crispasr"),
                         (args.nano_model, "Nano 模型")):  # fmt: skip
@@ -155,7 +161,7 @@ def main():
     reference = args.reference.read_text("utf-8") if args.reference else None
 
     options = transcription_options(
-        JobRequest(source_name=args.audio.name, expected_bytes=1, language="zh")
+        JobRequest(source_name=args.audio.name, expected_bytes=1, language=args.turbo_language)
     )
     manifest = {
         "audio": args.audio.name,
